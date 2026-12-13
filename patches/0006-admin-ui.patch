@@ -1,0 +1,836 @@
+diff --git a/frontend/src/api/__tests__/settings.authSourceDefaults.spec.ts b/frontend/src/api/__tests__/settings.authSourceDefaults.spec.ts
+index 48b3fa4..3491c28 100644
+--- a/frontend/src/api/__tests__/settings.authSourceDefaults.spec.ts
++++ b/frontend/src/api/__tests__/settings.authSourceDefaults.spec.ts
+@@ -13,7 +13,7 @@ import { listPlatformIds } from "@/constants/platformCatalog";
+ /** 与后端 AllowedQuotaPlatforms 一致的全部具体平台（平台清单）。 */
+ const quotaPlatforms = [
+   "anthropic", "openai", "gemini", "antigravity", "grok",
+-  "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud",
++  "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud", "mistral",
+ ];
+ 
+ /** 全部平台全 null 的 map，用于断言归一化默认值 */
+diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
+index 7bd8ead..9843ac8 100644
+--- a/frontend/src/components/account/AccountUsageCell.vue
++++ b/frontend/src/components/account/AccountUsageCell.vue
+@@ -540,6 +540,7 @@
+         :account="account"
+         @updated="handleOpenCodeGoUsageUpdated"
+       />
++      <MistralQuotaCell v-else-if="account.platform === 'mistral'" :account="account" />
+       <div v-else class="space-y-1">
+         <!-- 子单元格各自按 模式×平台 判定可见；两者都不可见时（智谱 payg 无公开
+              余额端点、coding 探测也不适用）才回落到占位符。 -->
+@@ -797,6 +798,7 @@ import GrokQuotaProbeCell from './GrokQuotaProbeCell.vue'
+ import CNProviderQuotaCell from './CNProviderQuotaCell.vue'
+ import CNProviderBalanceCell from './CNProviderBalanceCell.vue'
+ import OllamaCloudUsageCell from './OllamaCloudUsageCell.vue'
++import MistralQuotaCell from './MistralQuotaCell.vue'
+ import {
+   cnQuotaCellVisible as cnQuotaCellVisibleFn,
+   cnBalanceCellVisible as cnBalanceCellVisibleFn,
+diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
+index 05afebd..ba31d2b 100644
+--- a/frontend/src/components/account/CreateAccountModal.vue
++++ b/frontend/src/components/account/CreateAccountModal.vue
+@@ -3374,6 +3374,12 @@
+         </div>
+       </div>
+ 
++      <MistralAccountFields
++        v-if="form.platform === 'mistral' && accountCategory === 'apikey'"
++        v-model="mistralAllowApiFallback"
++        :mode="resolveProviderAccountMode('mistral', accountMode)"
++      />
++
+       <div>
+         <div class="mb-1 flex items-center gap-2">
+           <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
+@@ -4410,6 +4416,8 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
+ import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+ import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
+ import Toggle from '@/components/common/Toggle.vue'
++import MistralAccountFields from './MistralAccountFields.vue'
++import { applyMistralExtra } from './mistralAccount'
+ import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
+ import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
+ import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
+@@ -4510,7 +4518,7 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
+ const baseUrlHint = computed(() => {
+   if (form.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
+   if (form.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
+-  if (form.platform === 'grok') return ''
++  if (form.platform === 'grok' || form.platform === 'mistral') return ''
+   return t('admin.accounts.baseUrlHint')
+ })
+ 
+@@ -4543,6 +4551,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
+ 
+ const apiKeyValuePlaceholder = computed(() => {
+   switch (form.platform) {
++    case 'mistral':
++      return ''
+     case 'openai':
+       return 'sk-proj-...'
+     case 'gemini':
+@@ -4661,6 +4671,7 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
+ // ── 国产供应商（Kimi / Zhipu / DeepSeek）账号类型、API 协议与端点 ──
+ // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 openCodeAccountMode。
+ const accountMode = ref<string>('payg')
++const mistralAllowApiFallback = ref(false)
+ const openCodeAccountMode = ref<OpenCodeAccountMode>('zen')
+ // Ollama Cloud 双额度模式：legacy（5h/7d 滚动窗口）/ credits（月度美元信用池）。
+ const ollamaAccountMode = ref<OllamaCloudAccountMode>('ollama_legacy')
+@@ -5564,6 +5575,9 @@ watch(
+       anthropicAPIKeyAuthScheme.value = 'x_api_key'
+       webSearchEmulationMode.value = 'default'
+     }
++    if (newPlatform !== 'mistral') {
++      mistralAllowApiFallback.value = false
++    }
+     // 请求头覆写为平台相关配置（常用头集合不同），切换平台时清空，
+     // 避免上一平台的配置行被提交到新平台账号
+     headerOverrideEnabled.value = false
+@@ -5985,6 +5999,7 @@ const resetForm = () => {
+   upstreamGroupSyncEnabled.value = false
+   createSchedulingThresholdOverrideEnabled.value = false
+   createSchedulingThresholdOverrideValue.value = 100
++  mistralAllowApiFallback.value = false
+   editQuotaLimit.value = null
+   editQuotaDailyLimit.value = null
+   editQuotaWeeklyLimit.value = null
+@@ -6605,7 +6620,8 @@ const handleSubmit = async () => {
+   }
+ 
+   form.credentials = credentials
+-  const extra = buildAnthropicExtra(buildOpenAIExtra())
++  const baseExtra = buildAnthropicExtra(buildOpenAIExtra())
++  const extra = form.platform === 'mistral' ? applyMistralExtra(baseExtra, accountMode.value, mistralAllowApiFallback.value, 'create') : baseExtra
+ 
+   await doCreateAccount({
+     ...form,
+diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
+index c7709c3..bbe8a6c 100644
+--- a/frontend/src/components/account/EditAccountModal.vue
++++ b/frontend/src/components/account/EditAccountModal.vue
+@@ -57,7 +57,9 @@
+                     ? 'https://cloudcode-pa.googleapis.com'
+                     : account.platform === 'grok'
+                       ? 'https://api.x.ai/v1'
+-                      : 'https://api.anthropic.com'
++                      : account.platform === 'mistral'
++                        ? defaultBaseUrl
++                        : 'https://api.anthropic.com'
+             "
+           />
+           <p v-if="baseUrlHint" class="input-hint">{{ baseUrlHint }}</p>
+@@ -271,7 +273,9 @@
+                     ? 'sk-...'
+                     : account.platform === 'grok'
+                       ? 'xai-...'
+-                      : 'sk-ant-...'
++                      : account.platform === 'mistral'
++                        ? ''
++                        : 'sk-ant-...'
+             "
+           />
+           <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
+@@ -1954,6 +1958,12 @@
+         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+       </div>
+ 
++      <MistralAccountFields
++        v-if="account.platform === 'mistral' && account.type === 'apikey'"
++        v-model="mistralAllowApiFallback"
++        :mode="resolveProviderAccountMode('mistral', editAccountMode)"
++      />
++
+       <UpstreamRequestIdHeaderField
+         v-model="upstreamRequestIdHeader"
+         :platform="account.platform"
+@@ -3560,6 +3570,8 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
+ import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
+ import GroupSelector from '@/components/common/GroupSelector.vue'
+ import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
++import MistralAccountFields from './MistralAccountFields.vue'
++import { applyMistralExtra } from './mistralAccount'
+ import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
+ import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
+ import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
+@@ -3772,7 +3784,7 @@ const baseUrlHint = computed(() => {
+   if (!props.account) return t('admin.accounts.baseUrlHint')
+   if (props.account.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
+   if (props.account.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
+-  if (props.account.platform === 'grok') return ''
++  if (props.account.platform === 'grok' || props.account.platform === 'mistral') return ''
+   return t('admin.accounts.baseUrlHint')
+ })
+ 
+@@ -3836,6 +3848,7 @@ const editApiProtocol = ref<CnApiProtocol>('adaptive')
+ const editOpenCodeGoProtocolRules = ref<OpenCodeGoProtocolRule[]>(cloneOpenCodeGoProtocolRules())
+ // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 editOpenCodeAccountMode。
+ const editAccountMode = ref<string>('payg')
++const mistralAllowApiFallback = ref(false)
+ const editOpenCodeAccountMode = ref<OpenCodeAccountMode>('go')
+ // 国产厂商的接入模式只有 payg / coding。
+ const cnPresetMode = computed<CnAccountMode>(() => (editAccountMode.value === 'coding' ? 'coding' : 'payg'))
+@@ -4801,6 +4814,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+   mixedChannelWarningRawMessage.value = ''
+   mixedChannelWarningAction.value = null
+   form.name = newAccount.name
++  mistralAllowApiFallback.value = newAccount.extra?.allow_api_fallback === true
+   form.notes = newAccount.notes || ''
+   form.proxy_id = newAccount.proxy_id
+   form.concurrency = newAccount.concurrency
+@@ -5090,6 +5104,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+       if (!cnSupportsNativeResponses(newAccount.platform, currentOpenCodeOrCNMode()) && editApiProtocol.value === 'responses') {
+         editApiProtocol.value = 'chat_completions'
+       }
++      if (newAccount.platform === 'mistral' && editApiProtocol.value === 'anthropic') {
++        editApiProtocol.value = 'chat_completions'
++      }
+       const adaptiveDefaults = defaultCNAdaptiveBaseUrls(newAccount.platform, currentOpenCodeOrCNMode())
+       const storedBaseUrls = (credentials.api_base_urls as Record<string, unknown> | undefined) || {}
+       const legacyBaseUrl = typeof credentials.base_url === 'string' ? credentials.base_url.trim() : ''
+@@ -6697,6 +6714,10 @@ const handleSubmit = async () => {
+       updatePayload.extra = newExtra
+     }
+ 
++    if (props.account.platform === 'mistral' && props.account.type === 'apikey') {
++      updatePayload.extra = applyMistralExtra(updatePayload.extra ?? props.account.extra, editAccountMode.value, mistralAllowApiFallback.value, 'edit')
++    }
++
+     // 上游ID头名只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。
+     const nextUpstreamRequestIdHeader = upstreamRequestIdHeader.value.trim()
+     if (nextUpstreamRequestIdHeader !== readUpstreamRequestIdHeader(props.account.extra)) {
+diff --git a/frontend/src/components/account/MistralAccountFields.vue b/frontend/src/components/account/MistralAccountFields.vue
+new file mode 100644
+index 0000000..5e5f515
+--- /dev/null
++++ b/frontend/src/components/account/MistralAccountFields.vue
+@@ -0,0 +1,23 @@
++<script setup lang="ts">
++import { useId } from 'vue'
++import { useI18n } from 'vue-i18n'
++import Toggle from '@/components/common/Toggle.vue'
++
++defineProps<{ mode: string }>()
++const enabled = defineModel<boolean>({ default: false })
++const id = useId()
++const { t } = useI18n()
++</script>
++
++<template>
++  <div v-if="mode !== 'payg'" class="flex items-center justify-between gap-3">
++    <label :for="id" class="text-sm text-gray-700 dark:text-gray-200">
++      {{ t('admin.accounts.mistral.allowApiFallback') }}
++    </label>
++    <Toggle
++      :id="id"
++      v-model="enabled"
++      :aria-label="t('admin.accounts.mistral.allowApiFallback')"
++    />
++  </div>
++</template>
+diff --git a/frontend/src/components/account/MistralQuotaCell.vue b/frontend/src/components/account/MistralQuotaCell.vue
+new file mode 100644
+index 0000000..e00d19d
+--- /dev/null
++++ b/frontend/src/components/account/MistralQuotaCell.vue
+@@ -0,0 +1,164 @@
++<template>
++  <div v-if="visible" data-test="mistral-quota" class="min-w-[220px] space-y-1">
++    <div v-if="tiers.length" class="space-y-1">
++      <UsageProgressBar
++        v-for="tier in tiers"
++        :key="tier.window"
++        data-test="mistral-quota-tier"
++        :label="t(tier.window === 'vibe' ? 'admin.accounts.mistral.vibeBudget' : 'admin.accounts.mistral.apiBudget')"
++        :color="tier.window === 'api' ? 'emerald' : 'indigo'"
++        :utilization="tier.used_percent"
++        :resets-at="tier.reset_at"
++      />
++    </div>
++    <button
++      type="button"
++      data-test="mistral-quota-probe"
++      class="inline-flex items-center gap-0.5 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium leading-4 text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
++      :disabled="loading"
++      :title="t('admin.accounts.cnProviders.probeTooltip')"
++      @click="probe(true)"
++    >
++      {{ t('admin.accounts.cnProviders.probe') }}
++    </button>
++    <div v-if="error" class="truncate text-[10px] leading-4 text-red-600 dark:text-red-400" :title="error">
++      {{ error.length > 80 ? `${error.slice(0, 80)}...` : error }}
++    </div>
++  </div>
++  <div v-else class="text-xs text-gray-400" :title="t('admin.accounts.cnProviders.noBalanceEndpoint')">-</div>
++</template>
++
++<script lang="ts">
++const SNAPSHOT_STALE_MS = 15 * 60 * 1000
++const AUTO_PROBE_DEBOUNCE_MS = 5 * 60 * 1000
++const AUTH_BACKOFF_MS = 15 * 60 * 1000
++// Module state shared by all rows: list refreshes remount cells, so the
++// debounce and auth backoff must outlive one component instance.
++const autoProbeUntil = new Map<string, number>()
++</script>
++
++<script setup lang="ts">
++import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
++import { useI18n } from 'vue-i18n'
++import { adminAPI } from '@/api/admin'
++import type { Account } from '@/types'
++import { cnQuotaCellVisible } from './credentialsBuilder'
++import UsageProgressBar from './UsageProgressBar.vue'
++
++type MistralWindow = 'vibe' | 'api'
++interface MistralTier {
++  window: MistralWindow
++  used_percent: number
++  reset_at?: string
++}
++
++const props = defineProps<{ account: Account }>()
++const { t } = useI18n()
++
++const visible = computed(() => cnQuotaCellVisible(props.account))
++const loading = ref(false)
++const error = ref<string | null>(null)
++const probeTiers = ref<MistralTier[] | null>(null)
++let generation = 0
++
++const extra = () => (props.account.extra ?? {}) as Record<string, unknown>
++const isMistralWindow = (window: unknown): window is MistralWindow => window === 'vibe' || window === 'api'
++
++const snapshotTiers = computed<MistralTier[]>(() =>
++  (['vibe', 'api'] as const).flatMap((window) => {
++    const used = extra()[`mistral_${window}_used_percent`]
++    const reset = extra()[`mistral_${window}_reset_at`]
++    if (extra()[`mistral_${window}_initial_budget`] === 0 || typeof used !== 'number' || !Number.isFinite(used)) return []
++    return [{ window, used_percent: used, reset_at: typeof reset === 'string' && reset ? reset : undefined }]
++  })
++)
++const tiers = computed(() => probeTiers.value ?? snapshotTiers.value)
++
++const updatedAt = computed(() => {
++  const value = extra().mistral_usage_updated_at
++  return typeof value === 'string' ? value : ''
++})
++const snapshotKey = computed(() => JSON.stringify([snapshotTiers.value, updatedAt.value]))
++const connectionKey = computed(() => {
++  const creds = (props.account.credentials ?? {}) as Record<string, unknown>
++  return JSON.stringify([
++    props.account.proxy_id ?? null,
++    creds.account_mode ?? null,
++    creds.base_url ?? null,
++    creds.api_base_urls ?? null,
++    creds.header_override_enabled ?? null,
++    creds.header_overrides ?? null
++  ])
++})
++const autoProbeKey = computed(() => `${props.account.id}:${props.account.updated_at ?? ''}:${connectionKey.value}`)
++
++const snapshotIsStale = () => {
++  const ts = new Date(updatedAt.value).getTime()
++  return !updatedAt.value || Number.isNaN(ts) || Date.now() - ts > SNAPSHOT_STALE_MS
++}
++
++const errorMessage = (e: unknown) => {
++  const err = e as { message?: string; response?: { data?: { message?: string } } }
++  return err?.response?.data?.message || err?.message || t('common.error')
++}
++
++const probe = async (manual: boolean) => {
++  if (loading.value) return
++  const current = ++generation
++  const accountID = props.account.id
++  const conn = connectionKey.value
++  const snap = snapshotKey.value
++  const backoffKey = autoProbeKey.value
++  const isCurrent = () =>
++    current === generation && accountID === props.account.id && conn === connectionKey.value && snap === snapshotKey.value
++  loading.value = true
++  error.value = null
++  try {
++    const result = await adminAPI.cnProviders.queryQuota(accountID)
++    if (result.status_code === 401 || result.status_code === 403 || result.status_code === 404) {
++      autoProbeUntil.set(backoffKey, Date.now() + AUTH_BACKOFF_MS)
++    }
++    if (!isCurrent()) return
++    if (result.success) {
++      // The shared quota response type lists only the CN windows; Mistral
++      // reports vibe/api windows on the same endpoint.
++      probeTiers.value = ((result.tiers ?? []) as unknown as MistralTier[]).filter((tier) => isMistralWindow(tier.window))
++    } else if (manual) {
++      error.value = result.error || t('common.error')
++    }
++  } catch (e) {
++    if (isCurrent() && manual) error.value = errorMessage(e)
++  } finally {
++    if (current === generation) loading.value = false
++  }
++}
++
++const maybeAutoProbe = () => {
++  if (!visible.value || !snapshotIsStale()) return
++  const key = autoProbeKey.value
++  if (Date.now() < (autoProbeUntil.get(key) ?? 0)) return
++  autoProbeUntil.set(key, Date.now() + AUTO_PROBE_DEBOUNCE_MS)
++  void probe(false)
++}
++
++onMounted(maybeAutoProbe)
++onBeforeUnmount(() => {
++  generation++
++})
++
++// A new account, connection, or saved edit may re-probe a stale snapshot; an
++// edit that keeps the connection keeps the live probe bars.
++watch([() => props.account.id, connectionKey, () => props.account.updated_at], ([id, conn], [prevId, prevConn]) => {
++  if (id !== prevId || conn !== prevConn) {
++    generation++
++    probeTiers.value = null
++    error.value = null
++    loading.value = false
++  }
++  if (probeTiers.value == null) maybeAutoProbe()
++})
++watch(snapshotKey, () => {
++  probeTiers.value = null
++  maybeAutoProbe()
++})
++</script>
+diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+index 9d2b7e0..cf68bd7 100644
+--- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+@@ -824,7 +824,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+     const labels = (testid: string) =>
+       wrapper.get(`[data-testid="${testid}"]`).findAll('button').map(button => button.text().trim())
+     expect(labels('platform-row-cn')).toEqual(['Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax'])
+-    expect(labels('platform-row-aggregators')).toEqual(['OpenCode', 'Command Code', 'Cline', 'Ollama'])
++    expect(labels('platform-row-aggregators')).toEqual(['OpenCode', 'Command Code', 'Cline', 'Mistral', 'Ollama'])
+     // Ollama Cloud 有专属表单（双额度模式），不得再由平台清单生成一个通用按钮。
+     expect(wrapper.find('[data-testid="platform-button-ollama_cloud"]').exists()).toBe(false)
+   })
+diff --git a/frontend/src/components/account/__tests__/credentialsBuilder.platformCatalog.spec.ts b/frontend/src/components/account/__tests__/credentialsBuilder.platformCatalog.spec.ts
+index fab8f0c..47e7f83 100644
+--- a/frontend/src/components/account/__tests__/credentialsBuilder.platformCatalog.spec.ts
++++ b/frontend/src/components/account/__tests__/credentialsBuilder.platformCatalog.spec.ts
+@@ -59,7 +59,7 @@ const legacyZenRules = [
+ ]
+ 
+ function legacyIsMultiProtocol(platform: string): boolean {
+-  return ['kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud'].includes(platform)
++  return ['kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud', 'mistral'].includes(platform)
+ }
+ 
+ function legacySupportsResponses(platform: string): boolean {
+@@ -68,7 +68,7 @@ function legacySupportsResponses(platform: string): boolean {
+ 
+ function legacyHeaderOverride(platform: string, type: string): boolean {
+   // ollama_cloud：后端 IsHeaderOverrideCapable 一直放行 apikey，旧前端漏列，改由清单驱动后对齐。
+-  if (['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud'].includes(platform)) {
++  if (['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud', 'mistral'].includes(platform)) {
+     return type === 'apikey'
+   }
+   if (platform === 'grok') return type === 'apikey' || type === 'oauth'
+diff --git a/frontend/src/components/account/credentialsBuilder.ts b/frontend/src/components/account/credentialsBuilder.ts
+index d55a4ab..a9caf8b 100644
+--- a/frontend/src/components/account/credentialsBuilder.ts
++++ b/frontend/src/components/account/credentialsBuilder.ts
+@@ -419,6 +419,10 @@ export function providerModeLabel(mode: string, t: (key: string) => string): str
+       return t('admin.accounts.ollamaCloud.accountMode.legacy')
+     case 'ollama_credits':
+       return t('admin.accounts.ollamaCloud.accountMode.credits')
++    case 'vibe_http':
++      return t('admin.accounts.mistral.vibeHTTP')
++    case 'vibe_acp':
++      return t('admin.accounts.mistral.vibeACP')
+     default:
+       return mode
+   }
+@@ -705,6 +709,7 @@ export function cnQuotaCellVisible(account: CNUsageCellAccount): boolean {
+   const { platform } = account
+   const mode = cnUsageCellAccountMode(account)
+   if (platform === 'opencode_go') return mode !== 'zen'
++  if (platform === 'mistral') return officialAccountAPISupported(account, mode)
+   // Command Code、Cline：订阅窗口与积分由一次探测同时刷新。
+   if (OFFICIAL_ACCOUNT_API_PLATFORMS.includes(platform)) return officialAccountAPISupported(account, mode)
+   return (platform === 'kimi' || platform === 'zhipu' || platform === 'minimax') && mode === 'coding'
+diff --git a/frontend/src/components/account/mistralAccount.ts b/frontend/src/components/account/mistralAccount.ts
+new file mode 100644
+index 0000000..465576f
+--- /dev/null
++++ b/frontend/src/components/account/mistralAccount.ts
+@@ -0,0 +1,22 @@
++import { resolveProviderAccountMode } from './credentialsBuilder'
++
++/**
++ * Returns a copy of extra with the Mistral API fallback flag. PayG accounts
++ * have no fallback: create omits the key, edit stores false.
++ */
++export function applyMistralExtra(
++  extra: object | undefined,
++  accountMode: unknown,
++  allowApiFallback: boolean,
++  formMode: 'create' | 'edit'
++): Record<string, unknown> | undefined {
++  const next: Record<string, unknown> = { ...extra }
++  if (resolveProviderAccountMode('mistral', accountMode) !== 'payg') {
++    next.allow_api_fallback = allowApiFallback
++  } else if (formMode === 'edit') {
++    next.allow_api_fallback = false
++  } else {
++    delete next.allow_api_fallback
++  }
++  return Object.keys(next).length > 0 ? next : undefined
++}
+diff --git a/frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts b/frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts
+index e6fbc97..357e903 100644
+--- a/frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts
++++ b/frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts
+@@ -115,7 +115,7 @@ describe('UserPlatformQuotaModal', () => {
+     const rows = w.findAll('tbody tr')
+     expect(rows.map(row => row.find('td').text())).toEqual([
+       'anthropic', 'openai', 'gemini', 'antigravity', 'grok',
+-      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud',
++      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud', 'mistral',
+     ])
+     for (const row of rows) {
+       const inputs = row.findAll('input[type=number]')
+diff --git a/frontend/src/components/common/ModelIcon.vue b/frontend/src/components/common/ModelIcon.vue
+index 2a05bf7..4884ddb 100644
+--- a/frontend/src/components/common/ModelIcon.vue
++++ b/frontend/src/components/common/ModelIcon.vue
+@@ -192,7 +192,9 @@ const iconKey = computed(() => {
+   // Mistral
+   if (modelLower.includes('mistral') || modelLower.includes('mixtral') ||
+       modelLower.includes('codestral') || modelLower.includes('pixtral') ||
+-      modelLower.includes('voxtral') || modelLower.includes('magistral')) return 'mistral'
++      modelLower.includes('voxtral') || modelLower.includes('magistral') ||
++      modelLower.includes('ministral') || modelLower.includes('devstral') ||
++      modelLower.includes('shieldstral') || modelLower.includes('timestral') || modelLower.includes('clipstral')) return 'mistral'
+ 
+   // Meta Llama
+   if (modelLower.includes('llama')) return 'meta'
+diff --git a/frontend/src/components/common/PlatformIcon.vue b/frontend/src/components/common/PlatformIcon.vue
+index be9d759..2fde88a 100644
+--- a/frontend/src/components/common/PlatformIcon.vue
++++ b/frontend/src/components/common/PlatformIcon.vue
+@@ -5,6 +5,9 @@
+       d="m3.127 10.604 3.135-1.76.053-.153-.053-.085H6.11l-.525-.032-1.791-.048-1.554-.065-1.505-.08-.38-.081L0 7.832l.036-.234.32-.214.455.04 1.009.069 1.513.105 1.097.064 1.626.17h.259l.036-.105-.089-.065-.068-.064-1.566-1.062-1.695-1.121-.887-.646-.48-.327-.243-.306-.104-.67.435-.48.585.04.15.04.593.456 1.267.981 1.654 1.218.242.202.097-.068.012-.049-.109-.181-.9-1.626-.96-1.655-.428-.686-.113-.411a2 2 0 0 1-.068-.484l.496-.674L4.446 0l.662.089.279.242.411.94.666 1.48 1.033 2.014.302.597.162.553.06.17h.105v-.097l.085-1.134.157-1.392.154-1.792.052-.504.25-.605.497-.327.387.186.319.456-.045.294-.19 1.23-.37 1.93-.243 1.29h.142l.161-.16.654-.868 1.097-1.372.484-.545.565-.601.363-.287h.686l.505.751-.226.775-.707.895-.585.759-.839 1.13-.524.904.048.072.125-.012 1.897-.403 1.024-.186 1.223-.21.553.258.06.263-.218.536-1.307.323-1.533.307-2.284.54-.028.02.032.04 1.029.098.44.024h1.077l2.005.15.525.346.315.424-.053.323-.807.411-3.631-.863-.872-.218h-.12v.073l.726.71 1.331 1.202 1.667 1.55.084.383-.214.302-.226-.032-1.464-1.101-.565-.497-1.28-1.077h-.084v.113l.295.432 1.557 2.34.08.718-.112.234-.404.141-.444-.08-.911-1.28-.94-1.44-.759-1.291-.093.053-.448 4.821-.21.246-.484.186-.403-.307-.214-.496.214-.98.258-1.28.21-1.016.19-1.263.112-.42-.008-.028-.092.012-.953 1.307-1.448 1.957-1.146 1.227-.274.109-.477-.247.045-.44.266-.39 1.586-2.018.956-1.25.617-.723-.004-.105h-.036l-4.212 2.736-.75.096-.324-.302.04-.496.154-.162 1.267-.871z"
+     />
+   </svg>
++  <svg v-else-if="platform === 'mistral'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
++    <path d="M3.428 3.4h3.429v3.428h3.429v3.429h-.002 3.431V6.828h3.427V3.4h3.43v13.714H24v3.429H13.714v-3.428h-3.428v-3.429h-3.43v3.428h3.43v3.429H0v-3.429h3.428V3.4zm10.286 13.715h3.428v-3.429h-3.427v3.429z" />
++  </svg>
+   <!-- OpenAI logo -->
+   <svg v-else-if="platform === 'openai'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
+     <path
+diff --git a/frontend/src/components/keys/UseKeyModal.vue b/frontend/src/components/keys/UseKeyModal.vue
+index ff8f376..7ae57a3 100644
+--- a/frontend/src/components/keys/UseKeyModal.vue
++++ b/frontend/src/components/keys/UseKeyModal.vue
+@@ -1322,6 +1322,7 @@ function generateRoutedCodexFiles(
+     minimax: 'MiniMax-M3',
+     opencode_go: 'glm-5.3',
+     ollama_cloud: 'gpt-oss:120b',
++    mistral: 'mistral-large-latest',
+     composite: 'gpt-6.1-sol'
+   }
+   const preferredModel = preferredModels[platform] || ''
+@@ -1341,6 +1342,7 @@ function generateRoutedCodexFiles(
+     command_code: 'Command Code',
+     cline: 'Cline',
+     ollama_cloud: 'Ollama Cloud',
++    mistral: 'Mistral',
+     composite: 'Composite'
+   }
+   const label = labels[platform]
+diff --git a/frontend/src/composables/useModelWhitelist.ts b/frontend/src/composables/useModelWhitelist.ts
+index e89e0ac..f67f81c 100644
+--- a/frontend/src/composables/useModelWhitelist.ts
++++ b/frontend/src/composables/useModelWhitelist.ts
+@@ -176,7 +176,19 @@ const mistralModels = [
+   'mistral-small-latest', 'mistral-medium-latest', 'mistral-large-latest',
+   'open-mistral-7b', 'open-mixtral-8x7b', 'open-mixtral-8x22b',
+   'codestral-latest', 'codestral-mamba',
+-  'pixtral-12b-2409', 'pixtral-large-latest'
++  'pixtral-12b-2409', 'pixtral-large-latest',
++  'mistral-large-4', 'mistral-small-2603', 'mistral-vibe-cli-latest', 'magistral-medium-latest', 'magistral-small-latest',
++  'devstral-latest', 'devstral-small-latest', 'ministral-14b-latest', 'ministral-8b-latest', 'ministral-3b-latest',
++  'open-mistral-nemo', 'voxtral-small-latest'
++]
++
++const mistralPresetMappings = [
++  { label: 'claude-opus-4-6', from: 'claude-opus-4-6', to: 'mistral-large-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
++  { label: 'claude-sonnet-4-6', from: 'claude-sonnet-4-6', to: 'mistral-large-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
++  { label: 'claude-haiku-4-5', from: 'claude-haiku-4-5', to: 'mistral-small-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
++  { label: 'gpt-5', from: 'gpt-5', to: 'mistral-large-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
++  { label: 'gpt-5-mini', from: 'gpt-5-mini', to: 'mistral-small-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
++  { label: 'mistral-vibe-cli-latest', from: 'mistral-vibe-cli-latest', to: 'mistral-large-4', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' }
+ ]
+ 
+ // Meta Llama
+@@ -591,6 +603,7 @@ export function getModelsByPlatform(platform: string): string[] {
+ 
+ // 按平台获取预设映射
+ export function getPresetMappingsByPlatform(platform: string) {
++  if (platform === 'mistral') return mistralPresetMappings
+   if (platform === 'openai') return openaiPresetMappings
+   if (platform === 'gemini') return geminiPresetMappings
+   if (platform === 'grok' || platform === 'xai') return grokPresetMappings
+diff --git a/frontend/src/constants/__tests__/platforms.spec.ts b/frontend/src/constants/__tests__/platforms.spec.ts
+index 4c19b63..24d35cc 100644
+--- a/frontend/src/constants/__tests__/platforms.spec.ts
++++ b/frontend/src/constants/__tests__/platforms.spec.ts
+@@ -28,7 +28,8 @@ const concretePlatforms = [
+   'typesafe',
+   'command_code',
+   'cline',
+-  'ollama_cloud'
++  'ollama_cloud',
++  'mistral'
+ ]
+ 
+ describe('platform option catalogs', () => {
+@@ -61,11 +62,11 @@ describe('platform catalog with a newly registered platform', () => {
+     expect(listPlatformIds()).toEqual(concretePlatforms)
+     expect(compositePrecedencePlatformIds()).toEqual([
+       'anthropic', 'gemini', 'openai', 'antigravity', 'grok',
+-      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud'
++      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud', 'mistral'
+     ])
+     expect(CONCRETE_PLATFORM_OPTIONS.map((option) => option.label)).toEqual([
+       'Anthropic', 'OpenAI', 'Gemini', 'Antigravity', 'Grok',
+-      'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax', 'OpenCode', 'TypeSafe / Jev', 'Command Code', 'Cline', 'Ollama Cloud'
++      'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax', 'OpenCode', 'TypeSafe / Jev', 'Command Code', 'Cline', 'Ollama Cloud', 'Mistral'
+     ])
+     expect(platformLabel('zhipu')).toBe('Zhipu GLM')
+     expect(platformLabel('composite')).toBe('Composite')
+diff --git a/frontend/src/constants/platformCatalog.builtin.json b/frontend/src/constants/platformCatalog.builtin.json
+index f5d2000..54c837d 100644
+--- a/frontend/src/constants/platformCatalog.builtin.json
++++ b/frontend/src/constants/platformCatalog.builtin.json
+@@ -307,6 +307,22 @@
+           }
+         ]
+       }
++    },
++    {
++      "id": "mistral",
++      "display_name": "Mistral",
++      "gateway": "openai",
++      "cn_provider": false,
++      "litellm_provider": "mistral",
++      "multi_protocol": {
++        "default_mode": "vibe_http",
++        "routing": "by_inbound",
++        "modes": [
++          { "mode": "vibe_http", "base_urls": { "chat_completions": "https://api.mistral.ai/v1" } },
++          { "mode": "payg", "base_urls": { "chat_completions": "https://api.mistral.ai/v1" } },
++          { "mode": "vibe_acp", "base_urls": { "chat_completions": "https://api.mistral.ai/v1" } }
++        ]
++      }
+     }
+   ],
+   "composite_precedence": [
+@@ -323,6 +339,7 @@
+     "typesafe",
+     "command_code",
+     "cline",
+-    "ollama_cloud"
++    "ollama_cloud",
++    "mistral"
+   ]
+ }
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index fe4b213..a83aafe 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -7,6 +7,13 @@ export default {
+       enableAutoRefresh: 'Enable auto refresh',
+       refreshInterval5s: '5 seconds',
+       refreshInterval10s: '10 seconds',
++      mistral: {
++        vibeHTTP: 'Vibe HTTP',
++        vibeACP: 'Vibe ACP',
++        allowApiFallback: 'Use API budget when Vibe budget is exhausted',
++        vibeBudget: 'Vibe',
++        apiBudget: 'API'
++      },
+       refreshInterval15s: '15 seconds',
+       refreshInterval30s: '30 seconds',
+       autoRefreshCountdown: 'Auto refresh: {seconds}s',
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index b2c799b..fa97d17 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -7,6 +7,13 @@ export default {
+       enableAutoRefresh: '启用自动刷新',
+       refreshInterval5s: '5 秒',
+       refreshInterval10s: '10 秒',
++      mistral: {
++        vibeHTTP: 'Vibe HTTP',
++        vibeACP: 'Vibe ACP',
++        allowApiFallback: 'Vibe 额度耗尽后使用 API 额度',
++        vibeBudget: 'Vibe',
++        apiBudget: 'API'
++      },
+       refreshInterval15s: '15 秒',
+       refreshInterval30s: '30 秒',
+       autoRefreshCountdown: '自动刷新：{seconds}s',
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index 5a5dae6..0c4a571 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -948,7 +948,7 @@ export interface UpdateGroupRequest {
+ // ==================== Account & Proxy Types ====================
+ 
+ /** 前端内置专属界面（图标、配色、表单等）的平台。 */
+-export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'ollama_cloud'
++export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'ollama_cloud' | 'mistral'
+ /**
+  * 账号平台：内置平台，或后端平台清单中新登记的平台（任意字符串）。
+  * `string & {}` 保留内置平台的字面量补全。
+diff --git a/frontend/src/utils/keyGroupProviders.ts b/frontend/src/utils/keyGroupProviders.ts
+index 6cc2e22..086a6af 100644
+--- a/frontend/src/utils/keyGroupProviders.ts
++++ b/frontend/src/utils/keyGroupProviders.ts
+@@ -12,6 +12,7 @@ const PROVIDER_BY_PLATFORM: Record<GroupPlatform, KeyGroupProvider> = {
+   zhipu: 'domestic',
+   deepseek: 'domestic',
+   minimax: 'domestic',
++  mistral: 'other',
+   gemini: 'other',
+   grok: 'other',
+   antigravity: 'other',
+diff --git a/frontend/src/utils/platformColors.ts b/frontend/src/utils/platformColors.ts
+index 94c14f9..8c7cab5 100644
+--- a/frontend/src/utils/platformColors.ts
++++ b/frontend/src/utils/platformColors.ts
+@@ -14,6 +14,7 @@ export type Platform =
+   | 'antigravity'
+   | 'gemini'
+   | 'grok'
++  | 'mistral'
+   | 'kimi'
+   | 'zhipu'
+   | 'deepseek'
+@@ -32,6 +33,7 @@ const BADGE: Record<Platform, string> = {
+   antigravity: 'bg-purple-500/10 text-purple-600 border-purple-500/30 dark:text-purple-400',
+   gemini: 'bg-blue-500/10 text-blue-600 border-blue-500/30 dark:text-blue-400',
+   grok: 'bg-zinc-800/10 text-zinc-800 border-zinc-800/30 dark:bg-zinc-500/10 dark:text-zinc-200 dark:border-zinc-500/30',
++  mistral: 'bg-orange-500/10 text-orange-600 border-orange-500/30 dark:text-orange-400',
+   kimi: 'bg-pink-500/10 text-pink-600 border-pink-500/30 dark:text-pink-400',
+   zhipu: 'bg-indigo-500/10 text-indigo-600 border-indigo-500/30 dark:text-indigo-400',
+   deepseek: 'bg-teal-500/10 text-teal-600 border-teal-500/30 dark:text-teal-400',
+@@ -52,6 +54,7 @@ const BADGE_LIGHT: Record<Platform, string> = {
+   antigravity: 'bg-purple-500/10 text-purple-600 dark:bg-purple-500/10 dark:text-purple-300',
+   gemini: 'bg-blue-500/10 text-blue-600 dark:bg-blue-500/10 dark:text-blue-300',
+   grok: 'bg-zinc-800/10 text-zinc-800 dark:bg-zinc-500/10 dark:text-zinc-200',
++  mistral: 'bg-orange-500/10 text-orange-600 dark:bg-orange-500/10 dark:text-orange-300',
+   kimi: 'bg-pink-500/10 text-pink-600 dark:bg-pink-500/10 dark:text-pink-300',
+   zhipu: 'bg-indigo-500/10 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-300',
+   deepseek: 'bg-teal-500/10 text-teal-600 dark:bg-teal-500/10 dark:text-teal-300',
+@@ -71,6 +74,7 @@ const BORDER: Record<Platform, string> = {
+   antigravity: 'border-purple-500/20 dark:border-purple-500/20',
+   gemini: 'border-blue-500/20 dark:border-blue-500/20',
+   grok: 'border-zinc-800/20 dark:border-zinc-500/20',
++  mistral: 'border-orange-500/20 dark:border-orange-500/20',
+   kimi: 'border-pink-500/20 dark:border-pink-500/20',
+   zhipu: 'border-indigo-500/20 dark:border-indigo-500/20',
+   deepseek: 'border-teal-500/20 dark:border-teal-500/20',
+@@ -91,6 +95,7 @@ const BORDER_STRONG: Record<Platform, string> = {
+   antigravity: 'border-purple-500/35 dark:border-purple-500/30',
+   gemini: 'border-blue-500/35 dark:border-blue-500/30',
+   grok: 'border-zinc-800/35 dark:border-zinc-500/35',
++  mistral: 'border-orange-500/35 dark:border-orange-500/30',
+   kimi: 'border-pink-500/35 dark:border-pink-500/30',
+   zhipu: 'border-indigo-500/35 dark:border-indigo-500/30',
+   deepseek: 'border-teal-500/35 dark:border-teal-500/30',
+@@ -112,6 +117,7 @@ const ACCENT: Record<Platform, string> = {
+   antigravity: '#a855f7', // purple-500
+   gemini: '#3b82f6', // blue-500
+   grok: '#71717a', // zinc-500
++  mistral: '#f97316',
+   kimi: '#ec4899', // pink-500
+   zhipu: '#6366f1', // indigo-500
+   deepseek: '#14b8a6', // teal-500
+@@ -132,6 +138,7 @@ const ACCENT_BAR: Record<Platform, string> = {
+   antigravity: 'bg-gradient-to-r from-purple-400 to-purple-500',
+   gemini: 'bg-gradient-to-r from-blue-400 to-blue-500',
+   grok: 'bg-gradient-to-r from-zinc-700 to-zinc-900',
++  mistral: 'bg-gradient-to-r from-orange-400 to-orange-500',
+   kimi: 'bg-gradient-to-r from-pink-400 to-pink-500',
+   zhipu: 'bg-gradient-to-r from-indigo-400 to-indigo-500',
+   deepseek: 'bg-gradient-to-r from-teal-400 to-teal-500',
+@@ -152,6 +159,7 @@ const TEXT: Record<Platform, string> = {
+   antigravity: 'text-purple-600 dark:text-purple-400',
+   gemini: 'text-blue-600 dark:text-blue-400',
+   grok: 'text-zinc-800 dark:text-zinc-200',
++  mistral: 'text-orange-600 dark:text-orange-400',
+   kimi: 'text-pink-600 dark:text-pink-400',
+   zhipu: 'text-indigo-600 dark:text-indigo-400',
+   deepseek: 'text-teal-600 dark:text-teal-400',
+@@ -172,6 +180,7 @@ const ICON: Record<Platform, string> = {
+   antigravity: 'text-purple-500 dark:text-purple-400',
+   gemini: 'text-blue-500 dark:text-blue-400',
+   grok: 'text-zinc-800 dark:text-zinc-200',
++  mistral: 'text-orange-500 dark:text-orange-400',
+   kimi: 'text-pink-500 dark:text-pink-400',
+   zhipu: 'text-indigo-500 dark:text-indigo-400',
+   deepseek: 'text-teal-500 dark:text-teal-400',
+@@ -192,6 +201,7 @@ const BUTTON: Record<Platform, string> = {
+   antigravity: 'bg-purple-500 text-white hover:bg-purple-600 active:bg-purple-700 dark:bg-purple-500/80 dark:hover:bg-purple-500',
+   gemini: 'bg-blue-500 text-white hover:bg-blue-600 active:bg-blue-700 dark:bg-blue-500/80 dark:hover:bg-blue-500',
+   grok: 'bg-zinc-800 text-white hover:bg-zinc-900 active:bg-black dark:bg-zinc-700 dark:hover:bg-zinc-600',
++  mistral: 'bg-orange-500 text-white hover:bg-orange-600 active:bg-orange-700 dark:bg-orange-500/80 dark:hover:bg-orange-500',
+   kimi: 'bg-pink-500 text-white hover:bg-pink-600 active:bg-pink-700 dark:bg-pink-500/80 dark:hover:bg-pink-500',
+   zhipu: 'bg-indigo-500 text-white hover:bg-indigo-600 active:bg-indigo-700 dark:bg-indigo-500/80 dark:hover:bg-indigo-500',
+   deepseek: 'bg-teal-500 text-white hover:bg-teal-600 active:bg-teal-700 dark:bg-teal-500/80 dark:hover:bg-teal-500',
+@@ -212,6 +222,7 @@ const DISCOUNT: Record<Platform, string> = {
+   antigravity: 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300',
+   gemini: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
+   grok: 'bg-zinc-100 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200',
++  mistral: 'bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300',
+   kimi: 'bg-pink-100 text-pink-700 dark:bg-pink-900/40 dark:text-pink-300',
+   zhipu: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300',
+   deepseek: 'bg-teal-100 text-teal-700 dark:bg-teal-900/40 dark:text-teal-300',
+@@ -232,6 +243,7 @@ const GRADIENT: Record<Platform, string> = {
+   antigravity: 'from-purple-500 to-purple-600',
+   gemini: 'from-blue-500 to-blue-600',
+   grok: 'from-zinc-700 to-zinc-900',
++  mistral: 'from-orange-500 to-orange-600',
+   kimi: 'from-pink-500 to-pink-600',
+   zhipu: 'from-indigo-500 to-indigo-600',
+   deepseek: 'from-teal-500 to-teal-600',
+@@ -252,6 +264,7 @@ const GRADIENT_TEXT: Record<Platform, string> = {
+   antigravity: 'text-purple-100',
+   gemini: 'text-blue-100',
+   grok: 'text-zinc-100',
++  mistral: 'text-orange-100',
+   kimi: 'text-pink-100',
+   zhipu: 'text-indigo-100',
+   deepseek: 'text-teal-100',
+@@ -271,6 +284,7 @@ const GRADIENT_SUBTEXT: Record<Platform, string> = {
+   antigravity: 'text-purple-200',
+   gemini: 'text-blue-200',
+   grok: 'text-zinc-300',
++  mistral: 'text-orange-200',
+   kimi: 'text-pink-200',
+   zhipu: 'text-indigo-200',
+   deepseek: 'text-teal-200',
+@@ -293,6 +307,7 @@ function isPlatform(p: string): p is Platform {
+     p === 'antigravity' ||
+     p === 'gemini' ||
+     p === 'grok' ||
++    p === 'mistral' ||
+     p === 'kimi' ||
+     p === 'zhipu' ||
+     p === 'deepseek' ||

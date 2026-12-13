@@ -1,0 +1,955 @@
+diff --git a/backend/internal/repository/account_repo.go b/backend/internal/repository/account_repo.go
+index e46f465..d89e294 100644
+--- a/backend/internal/repository/account_repo.go
++++ b/backend/internal/repository/account_repo.go
+@@ -849,6 +849,12 @@ func lockAndMergeAccountProbeExtra(
+ 			extra[key] = value
+ 		}
+ 	}
++	if account.Platform == service.PlatformMistral && account.Type == service.AccountTypeAPIKey {
++		_ = rows.Close()
++		if err := mergeLockedMistralExtra(ctx, client, account, identityUnchanged, ollamaProxyIdentityUnchanged, extra); err != nil {
++			return nil, err
++		}
++	}
+ 	return extra, nil
+ }
+ 
+@@ -948,6 +954,10 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
+ 					- 'ollama_cloud_usage_snapshot'
+ 				-- 上游倍率探测已放宽到全部 API-key 平台：凭证变化即视为探测
+ 				-- 身份变化，丢弃 stale 快照。
++				WHEN platform = 'mistral'
++					AND type = 'apikey'
++					AND (`+mistralIdentityChangedSQL+`)
++				THEN `+mistralQuotaCleanupSQL("extra")+` - 'upstream_billing_probe'
+ 				WHEN type = 'apikey'
+ 					AND credentials IS DISTINCT FROM $1::jsonb
+ 				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe'
+@@ -3391,6 +3401,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+ 	}
+ 
+ 	setClauses = append(setClauses, "updated_at = NOW()")
++	setClauses = wrapMistralBulkExtra(setClauses, updates.Credentials, credentialPlaceholder, ollamaProxyIdentityChanged)
+ 
+ 	whereClause := " WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
+ 	args = append(args, pq.Array(ids))
+@@ -4222,7 +4233,9 @@ func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID i
+ 	// Probe snapshots belong to the network identity; invalidate only on a real proxy change.
+ 	res, err := r.sql.ExecContext(ctx, `
+ 		UPDATE accounts SET
+-			extra=CASE WHEN type='apikey' AND proxy_id IS DISTINCT FROM proxy_fallback_origin_id
++			extra=CASE WHEN platform='mistral' AND type='apikey' AND proxy_id IS DISTINCT FROM proxy_fallback_origin_id
++				THEN `+mistralQuotaCleanupSQL("extra")+` - 'upstream_billing_probe'
++				WHEN type='apikey' AND proxy_id IS DISTINCT FROM proxy_fallback_origin_id
+ 				THEN extra - 'upstream_billing_probe' ELSE extra END,
+ 			proxy_id=proxy_fallback_origin_id, proxy_fallback_origin_id=NULL, updated_at=NOW()
+ 		WHERE id=$1 AND proxy_fallback_origin_id IS NOT NULL AND deleted_at IS NULL`, accountID)
+diff --git a/backend/internal/repository/account_repo_mistral_quota.go b/backend/internal/repository/account_repo_mistral_quota.go
+new file mode 100644
+index 0000000..7ecb21d
+--- /dev/null
++++ b/backend/internal/repository/account_repo_mistral_quota.go
+@@ -0,0 +1,281 @@
++package repository
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"strings"
++
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/lib/pq"
++)
++
++// The Mistral billing probe owns these extra keys and the mistral:* scopes in
++// model_rate_limits. Ordinary account edits keep the locked database values
++// while the connection identity stays the same, and drop them when it changes.
++var (
++	mistralManagedExtraKeysSQLArray   = sqlTextArrayLiteral(service.MistralManagedExtraKeys)
++	mistralRateLimitScopeKeysSQLArray = sqlTextArrayLiteral(service.MistralRateLimitScopeKeys)
++	mistralIdentityChangedSQL         = mistralCredentialsIdentityChangedSQL("$1")
++)
++
++func sqlTextArrayLiteral(values []string) string {
++	quoted := make([]string, 0, len(values))
++	for _, value := range values {
++		quoted = append(quoted, "'"+strings.ReplaceAll(value, "'", "''")+"'")
++	}
++	return "ARRAY[" + strings.Join(quoted, ", ") + "]::text[]"
++}
++
++func mistralCredentialDiffClause(key, placeholder string) string {
++	return "COALESCE(credentials -> '" + key + "', 'null'::jsonb) IS DISTINCT FROM COALESCE(" + placeholder + "::jsonb -> '" + key + "', 'null'::jsonb)"
++}
++
++func mistralCredentialsIdentityChangedSQL(placeholder string) string {
++	keys := service.MistralQuotaIdentityKeys()
++	clauses := make([]string, 0, len(keys))
++	for _, key := range keys {
++		clauses = append(clauses, mistralCredentialDiffClause(key, placeholder))
++	}
++	return joinClauses(clauses, " OR ")
++}
++
++// mistralQuotaCleanupSQL removes the Mistral managed keys and mistral:* rate
++// limit scopes from expression. Non-object values become an empty object, and
++// an empty model_rate_limits map is removed.
++func mistralQuotaCleanupSQL(expression string) string {
++	return "(SELECT CASE WHEN _h.h = '{}'::jsonb THEN _c.c - 'model_rate_limits'" +
++		" ELSE jsonb_set(_c.c, '{model_rate_limits}'::text[], _h.h, true) END" +
++		" FROM LATERAL (SELECT (" + expression + ") AS e) _raw" +
++		" CROSS JOIN LATERAL (SELECT (CASE WHEN jsonb_typeof(_raw.e) = 'object' THEN _raw.e ELSE '{}'::jsonb END) - " + mistralManagedExtraKeysSQLArray + " AS c) _c" +
++		" CROSS JOIN LATERAL (SELECT CASE WHEN jsonb_typeof(_c.c -> 'model_rate_limits') = 'object' THEN (_c.c -> 'model_rate_limits') - " + mistralRateLimitScopeKeysSQLArray + " ELSE '{}'::jsonb END AS h) _h)"
++}
++
++// projectMistralSchedulerMetadata keeps the Mistral lane policy and quota
++// snapshot in the scheduler projection, so lane checks work before the full
++// account is loaded.
++func projectMistralSchedulerMetadata(metadata *service.Account, account service.Account) {
++	for _, key := range append([]string{"allow_api_fallback"}, service.MistralManagedExtraKeys...) {
++		if value, ok := account.Extra[key]; ok && value != nil {
++			if metadata.Extra == nil {
++				metadata.Extra = make(map[string]any)
++			}
++			metadata.Extra[key] = value
++		}
++	}
++}
++
++// mergeLockedMistralExtra copies the probe-owned Mistral state from the locked
++// account row into extra. The caller must hold the row lock and must have
++// closed its own result set first.
++func mergeLockedMistralExtra(ctx context.Context, client *dbent.Client, account *service.Account, identityUnchanged, proxyUnchanged bool, extra map[string]any) error {
++	var platform, accountType string
++	var credentialsRaw, extraRaw []byte
++	err := scanSingleRow(ctx, client, `
++		SELECT platform, type, credentials, COALESCE(extra, '{}'::jsonb)
++		FROM accounts
++		WHERE id = $1 AND deleted_at IS NULL
++	`, []any{account.ID}, &platform, &accountType, &credentialsRaw, &extraRaw)
++	if errors.Is(err, sql.ErrNoRows) {
++		return service.ErrAccountNotFound
++	}
++	if err != nil {
++		return err
++	}
++	current := map[string]any{}
++	credentials := map[string]any{}
++	if err := json.Unmarshal(extraRaw, &current); err != nil {
++		return err
++	}
++	if len(credentialsRaw) > 0 {
++		if err := json.Unmarshal(credentialsRaw, &credentials); err != nil {
++			return err
++		}
++	}
++	same := identityUnchanged || (proxyUnchanged && platform == account.Platform && accountType == account.Type &&
++		service.MistralQuotaCredentialsEqual(credentials, account.Credentials))
++	for _, key := range service.MistralManagedExtraKeys {
++		delete(extra, key)
++		if value, ok := current[key]; same && ok && value != nil {
++			extra[key] = value
++		}
++	}
++	holds, ok := current["model_rate_limits"].(map[string]any)
++	if !ok || len(holds) == 0 {
++		delete(extra, "model_rate_limits")
++		return nil
++	}
++	extra["model_rate_limits"] = copyJSONMap(holds)
++	if !same {
++		service.StripMistralModelRateLimits(extra)
++	}
++	return nil
++}
++
++// wrapMistralBulkExtra adds Mistral cleanup to a bulk update. Only Mistral
++// API-key rows whose identity or proxy changes are touched; other rows keep
++// their extra value unchanged, including NULL. The upstream expression stays
++// first in the SQL text, so its CASE branch order is unchanged.
++func wrapMistralBulkExtra(setClauses []string, credentials map[string]any, credentialPlaceholder, proxyChanged string) []string {
++	changes := make([]string, 0, 8)
++	for _, key := range service.MistralQuotaIdentityKeys() {
++		if _, ok := credentials[key]; ok {
++			changes = append(changes, mistralCredentialDiffClause(key, credentialPlaceholder))
++		}
++	}
++	if proxyChanged != "" {
++		changes = append(changes, proxyChanged)
++	}
++	if len(changes) == 0 {
++		return setClauses
++	}
++	wrap := func(expression string) string {
++		return "extra = (SELECT _mx.x FROM (SELECT (" + expression + ") AS e) _me CROSS JOIN LATERAL (SELECT CASE WHEN platform = 'mistral' AND type = 'apikey' AND (" +
++			joinClauses(changes, " OR ") + ") THEN " + mistralQuotaCleanupSQL("_me.e") + " ELSE _me.e END AS x) _mx)"
++	}
++	for i, clause := range setClauses {
++		if expression, ok := strings.CutPrefix(clause, "extra = "); ok {
++			setClauses[i] = wrap(expression)
++			return setClauses
++		}
++	}
++	return append(setClauses, wrap("extra"))
++}
++
++// UpdateMistralQuotaSnapshot stores a Mistral quota probe result only while
++// the connection identity used by the probe is current and the observation is
++// newer than the stored one. It does not change accounts.updated_at.
++func (r *accountRepository) UpdateMistralQuotaSnapshot(ctx context.Context, account *service.Account, snapshot service.MistralQuotaSnapshot) error {
++	if scoped := r.accountTransactionScope(ctx); scoped != r {
++		return scoped.UpdateMistralQuotaSnapshot(ctx, account, snapshot)
++	}
++	if account == nil {
++		return service.ErrAccountNilInput
++	}
++	if dbent.TxFromContext(ctx) == nil {
++		tx, err := r.client.Tx(ctx)
++		if errors.Is(err, dbent.ErrTxStarted) {
++			return r.updateMistralQuotaSnapshotInTx(ctx, account, snapshot)
++		}
++		if err != nil {
++			return err
++		}
++		defer func() { _ = tx.Rollback() }()
++		if err := r.updateMistralQuotaSnapshotInTx(dbent.NewTxContext(ctx, tx), account, snapshot); err != nil {
++			return err
++		}
++		if err := tx.Commit(); err != nil {
++			return err
++		}
++		r.syncSchedulerAccountSnapshot(ctx, account.ID)
++		return nil
++	}
++	return r.updateMistralQuotaSnapshotInTx(ctx, account, snapshot)
++}
++
++func (r *accountRepository) updateMistralQuotaSnapshotInTx(ctx context.Context, account *service.Account, snapshot service.MistralQuotaSnapshot) error {
++	client := clientFromContext(ctx, r.client)
++	matches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
++	if err != nil {
++		return err
++	}
++	if !matches {
++		return service.ErrMistralQuotaSnapshotStale
++	}
++	locked := &service.Account{Credentials: map[string]any{}}
++	var credentialsJSON []byte
++	err = scanSingleRow(ctx, client, `
++		SELECT platform, type, credentials, proxy_id
++		FROM accounts
++		WHERE id = $1 AND deleted_at IS NULL
++		FOR NO KEY UPDATE
++	`, []any{account.ID}, &locked.Platform, &locked.Type, &credentialsJSON, &locked.ProxyID)
++	if errors.Is(err, sql.ErrNoRows) {
++		return service.ErrAccountNotFound
++	}
++	if err != nil {
++		return err
++	}
++	if len(credentialsJSON) > 0 {
++		if err := json.Unmarshal(credentialsJSON, &locked.Credentials); err != nil {
++			return err
++		}
++	}
++	if locked.ProxyID != nil && account.ProxyID != nil && *locked.ProxyID == *account.ProxyID {
++		locked.Proxy = account.Proxy
++	}
++	if service.MistralQuotaConnectionKey(locked) != snapshot.ConnectionKey {
++		return service.ErrMistralQuotaSnapshotStale
++	}
++	values := make(map[string]any, len(snapshot.Updates))
++	removals := make([]string, 0, len(snapshot.Updates))
++	for key, value := range snapshot.Updates {
++		if value == nil {
++			removals = append(removals, key)
++		} else {
++			values[key] = value
++		}
++	}
++	payload, err := json.Marshal(values)
++	if err != nil {
++		return err
++	}
++	recovered := make([]string, 0, len(snapshot.RecoveredWallets))
++	for _, wallet := range snapshot.RecoveredWallets {
++		recovered = append(recovered, "mistral:"+wallet)
++	}
++	result, err := client.ExecContext(ctx, `
++		UPDATE accounts
++		SET extra = (
++			SELECT CASE
++				WHEN jsonb_typeof(_e.e -> 'model_rate_limits') IS DISTINCT FROM 'object' THEN _e.e
++				WHEN (_e.e -> 'model_rate_limits') - $5::text[] = '{}'::jsonb THEN _e.e - 'model_rate_limits'
++				ELSE jsonb_set(_e.e, '{model_rate_limits}', (_e.e -> 'model_rate_limits') - $5::text[])
++			END
++			FROM (SELECT ((CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END) || $2::jsonb) - $4::text[] AS e) _e
++		)
++		WHERE id = $1
++			AND deleted_at IS NULL
++			AND COALESCE(NULLIF(extra ->> 'mistral_usage_updated_at', '')::timestamptz, 'epoch'::timestamptz) < $3::timestamptz
++	`, account.ID, string(payload), snapshot.ObservedAt.UTC(), pq.Array(removals), pq.Array(recovered))
++	if err != nil {
++		return err
++	}
++	affected, err := result.RowsAffected()
++	if err != nil {
++		return err
++	}
++	if affected == 0 {
++		return service.ErrMistralQuotaSnapshotStale
++	}
++	return enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, nil)
++}
++
++// ClearMistralQuotaState removes the Mistral managed keys and all model rate
++// limits for ResetAccountQuota.
++func (r *accountRepository) ClearMistralQuotaState(ctx context.Context, id int64) error {
++	if scoped := r.accountTransactionScope(ctx); scoped != r {
++		return scoped.ClearMistralQuotaState(ctx, id)
++	}
++	client := clientFromContext(ctx, r.client)
++	result, err := client.ExecContext(ctx,
++		"UPDATE accounts SET extra = ((CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END) - "+mistralManagedExtraKeysSQLArray+") - 'model_rate_limits', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
++		id)
++	if err != nil {
++		return err
++	}
++	affected, err := result.RowsAffected()
++	if err != nil {
++		return err
++	}
++	if affected == 0 {
++		return service.ErrAccountNotFound
++	}
++	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
++		return err
++	}
++	r.syncSchedulerAccountSnapshot(ctx, id)
++	return nil
++}
+diff --git a/backend/internal/repository/scheduler_cache.go b/backend/internal/repository/scheduler_cache.go
+index b9dce0d..e834eb2 100644
+--- a/backend/internal/repository/scheduler_cache.go
++++ b/backend/internal/repository/scheduler_cache.go
+@@ -1574,6 +1574,9 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
+ 			metadata.Credentials["subscription_tier"] = tier
+ 		}
+ 	}
++	if account.Platform == service.PlatformMistral {
++		projectMistralSchedulerMetadata(&metadata, account)
++	}
+ 	return metadata
+ }
+ 
+diff --git a/backend/internal/service/admin_account.go b/backend/internal/service/admin_account.go
+index 98d7599..1db2230 100644
+--- a/backend/internal/service/admin_account.go
++++ b/backend/internal/service/admin_account.go
+@@ -156,6 +156,12 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
+ 	"codex_7d_reset_at":                    {},
+ }
+ 
++func init() {
++	for _, key := range MistralManagedExtraKeys {
++		duplicateAccountDiscardedExtraKeys[key] = struct{}{}
++	}
++}
++
+ func duplicateAccountExtra(value map[string]any) (map[string]any, error) {
+ 	cloned, err := cloneAccountJSONMap(value)
+ 	if err != nil {
+@@ -524,6 +530,12 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
+ 		Schedulable: true,
+ 	}
+ 	groupSync := input.GroupSyncEnabled != nil && *input.GroupSyncEnabled
++	if account.Platform == PlatformMistral {
++		StripMistralManagedExtra(account.Extra, false)
++		if _, _, err := mistralAccountSettings(account); err != nil {
++			return nil, err
++		}
++	}
+ 	if groupSync && input.ProbeEnabled != nil && !*input.ProbeEnabled {
+ 		return nil, ErrUpstreamBillingGroupSyncRequiresProbe
+ 	}
+@@ -753,6 +765,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 		}
+ 	}
+ 	wasOveragesEnabled := account.IsOveragesEnabled()
++	var beforeMistral *Account
++	if account.Platform == PlatformMistral {
++		beforeMistral = &Account{Platform: account.Platform, Type: account.Type, Credentials: maps.Clone(account.Credentials), ProxyID: account.ProxyID}
++	}
+ 
+ 	if input.Name != "" {
+ 		account.Name = input.Name
+@@ -810,6 +826,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 		delete(normalizedExtra, OllamaCloudUsageSnapshotExtraKey)
+ 		delete(normalizedExtra, OpenCodeGoUsageAutoRefreshExtraKey)
+ 		delete(normalizedExtra, OpenCodeGoUsageSnapshotExtraKey)
++		for _, key := range MistralManagedExtraKeys {
++			delete(normalizedExtra, key)
++			if account.Platform == PlatformMistral && account.Extra[key] != nil {
++				normalizedExtra[key] = account.Extra[key]
++			}
++		}
+ 		// 目录观察和能力 metadata 只由同步写入。表单里的旧值或注入值不能进入本次更新。
+ 		delete(normalizedExtra, grokObservedModelsExtraKey)
+ 		delete(normalizedExtra, UpstreamModelMetadataExtraKey)
+@@ -940,6 +962,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 			delete(account.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
+ 			delete(account.Extra, OpenCodeGoUsageSnapshotExtraKey)
+ 		}
++		if account.Platform == PlatformMistral && (account.Type != AccountTypeAPIKey || !mistralAccountIdentitySame(beforeMistral, account)) {
++			StripMistralManagedExtra(account.Extra, true)
++		}
+ 	}
+ 	if account.Extra != nil && !isOpenAIAutoResetCreditAccount(account) {
+ 		stripOpenAIAutoResetCreditManagedExtra(account.Extra, true)
+@@ -1029,6 +1054,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 		}
+ 	}
+ 
++	if account.Platform == PlatformMistral {
++		if _, _, err := mistralAccountSettings(account); err != nil {
++			return nil, err
++		}
++	}
+ 	billingSettingsAppliedAtomically := false
+ 	updater := s.accountBillingRepo
+ 	if updater == nil {
+@@ -1159,6 +1189,16 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
+ 			}
+ 		}
+ 	}
++	StripMistralManagedExtra(updates, false)
++	if _, exists := updates["allow_api_fallback"]; exists {
++		account, err := loadAccount()
++		if err != nil {
++			return err
++		}
++		if err := validateMistralPolicyUpdate(account, nil, updates); err != nil {
++			return err
++		}
++	}
+ 	if len(updates) == 0 {
+ 		return nil
+ 	}
+@@ -1198,6 +1238,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
+ 	if len(input.AccountIDs) == 0 {
+ 		return result, nil
+ 	}
++	StripMistralManagedExtra(input.Extra, false)
+ 	if input.GroupIDs != nil {
+ 		if err := s.validateGroupIDsExist(ctx, *input.GroupIDs); err != nil {
+ 			return nil, err
+@@ -1237,6 +1278,15 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
+ 		}
+ 		result.LongContextInheritedCount = inheritedCount
+ 	}
++	_, modeTouched := input.Credentials["account_mode"]
++	_, fallbackTouched := input.Extra["allow_api_fallback"]
++	if modeTouched || fallbackTouched {
++		for _, account := range cachedTargets {
++			if err := validateMistralPolicyUpdate(account, input.Credentials, input.Extra); err != nil {
++				return nil, err
++			}
++		}
++	}
+ 	if input.ProbeEnabled != nil {
+ 		for _, accountID := range input.AccountIDs {
+ 			account, ok := targetsByID[accountID]
+@@ -1962,6 +2012,9 @@ func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) erro
+ 		return infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_NO_QUOTA_RESET",
+ 			"cannot reset quota for a spark shadow account; manage it on the parent account")
+ 	}
++	if account.Platform == PlatformMistral {
++		return s.resetMistralQuota(ctx, id)
++	}
+ 	return s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id)
+ }
+ 
+diff --git a/backend/internal/service/cn_provider_quota_service.go b/backend/internal/service/cn_provider_quota_service.go
+index 54a47a6..cf996e3 100644
+--- a/backend/internal/service/cn_provider_quota_service.go
++++ b/backend/internal/service/cn_provider_quota_service.go
+@@ -113,10 +113,17 @@ func (s *CNProviderQuotaService) QueryUsageForAccount(ctx context.Context, accou
+ 		return nil, err
+ 	}
+ 	key := "cn_quota:" + strconv.FormatInt(account.ID, 10)
++	probe := s.queryUsageForAccount
++	if account.Platform == PlatformMistral {
++		var err error
++		if key, probe, err = s.mistralQuotaProbe(ctx, account, key); err != nil {
++			return nil, err
++		}
++	}
+ 	resultCh := s.flight.DoChan(key, func() (any, error) {
+ 		probeCtx, cancel := context.WithTimeout(context.Background(), cnQuotaUpstreamTimeout+5*time.Second)
+ 		defer cancel()
+-		return s.queryUsageForAccount(probeCtx, account)
++		return probe(probeCtx, account)
+ 	})
+ 	select {
+ 	case <-ctx.Done():
+@@ -315,6 +322,9 @@ func validateCodingPlanAccount(account *Account) error {
+ 	if account == nil {
+ 		return infraerrors.New(http.StatusNotFound, "CN_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+ 	}
++	if account.Platform == PlatformMistral {
++		return nil
++	}
+ 	if account.IsOpenCodeGoPlan() {
+ 		return nil
+ 	}
+diff --git a/backend/internal/service/mistral_usage.go b/backend/internal/service/mistral_usage.go
+new file mode 100644
+index 0000000..14558e8
+--- /dev/null
++++ b/backend/internal/service/mistral_usage.go
+@@ -0,0 +1,376 @@
++package service
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"maps"
++	"math"
++	"net/http"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++)
++
++// MistralManagedExtraKeys lists the account extra keys that the Mistral
++// billing probe owns.
++var MistralManagedExtraKeys = func() []string {
++	keys := []string{"mistral_usage_updated_at"}
++	for _, wallet := range mistralWallets {
++		for _, field := range []string{"used_percent", "initial_budget", "reset_at", "payg_enabled"} {
++			keys = append(keys, mistralWalletKey(wallet, field))
++		}
++	}
++	return keys
++}()
++
++// mistralValidatedBillingTargets returns the Beta Billing budget and
++// subscription URLs. They are built only for the official HTTPS host, so the
++// API key never goes to a custom base URL.
++func mistralValidatedBillingTargets(cfg *config.Config, account *Account) (string, string, error) {
++	if account == nil || account.Type != AccountTypeAPIKey || strings.TrimSpace(account.GetCredential("api_key")) == "" {
++		return "", "", infraerrors.New(http.StatusBadRequest, "MISTRAL_QUOTA_APIKEY_REQUIRED", "Mistral quota requires an API key account")
++	}
++	base, err := url.Parse(strings.TrimSpace(account.GetOpenAIBaseURL()))
++	if err != nil || !strings.EqualFold(base.Scheme, "https") || base.User != nil || !strings.EqualFold(base.Hostname(), "api.mistral.ai") || (base.Port() != "" && base.Port() != "443") {
++		return "", "", infraerrors.New(http.StatusBadRequest, "MISTRAL_QUOTA_OFFICIAL_HOST_REQUIRED", "Mistral quota requires the official HTTPS Mistral API URL")
++	}
++	var targets [2]string
++	for i, endpoint := range []string{"budget", "subscription"} {
++		if targets[i], err = cnValidateProbeURL(cfg, "https://api.mistral.ai/v1/billing/"+endpoint); err != nil {
++			return "", "", infraerrors.New(http.StatusForbidden, "CN_QUOTA_URL_REJECTED", err.Error())
++		}
++	}
++	return targets[0], targets[1], nil
++}
++
++// MistralQuotaConnectionKey binds an account's Mistral transport identity
++// (platform, type, identity credentials, and proxy connection tuple).
++func MistralQuotaConnectionKey(account *Account) string {
++	if account == nil {
++		return ""
++	}
++	keys := MistralQuotaIdentityKeys()
++	creds := make([]any, len(keys))
++	for i, key := range keys {
++		creds[i] = account.Credentials[key]
++	}
++	var proxy any
++	if p := account.Proxy; p != nil {
++		proxy = []any{p.ID, p.Protocol, p.Host, p.Port, p.Username, p.Password, p.Status}
++	}
++	identity, _ := json.Marshal([]any{account.Platform, account.Type, creds, account.ProxyID, proxy})
++	return fmt.Sprintf("%x", sha256.Sum256(identity))
++}
++
++// MistralQuotaIdentityKeys lists the credential keys that define a Mistral
++// account's connection identity.
++func MistralQuotaIdentityKeys() []string {
++	return []string{"api_key", "base_url", "api_base_urls", "api_protocol", "account_mode", credKeyHeaderOverrideEnabled, credKeyHeaderOverrides}
++}
++
++// MistralQuotaSnapshot holds one Mistral quota probe result for atomic
++// persistence.
++type MistralQuotaSnapshot struct {
++	ConnectionKey    string
++	ObservedAt       time.Time
++	Updates          map[string]any
++	RecoveredWallets []string
++}
++
++// ErrMistralQuotaSnapshotStale indicates that the account identity or the
++// observation order changed before persistence.
++var ErrMistralQuotaSnapshotStale = errors.New("mistral quota snapshot is stale")
++
++type mistralQuotaRepository interface {
++	UpdateMistralQuotaSnapshot(ctx context.Context, account *Account, snapshot MistralQuotaSnapshot) error
++	ClearMistralQuotaState(ctx context.Context, id int64) error
++}
++
++// MistralJSONEqual compares two JSON-compatible values by their encoding.
++func MistralJSONEqual(left, right any) bool {
++	leftJSON, leftErr := json.Marshal(left)
++	rightJSON, rightErr := json.Marshal(right)
++	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
++}
++
++// MistralQuotaCredentialsEqual compares the identity credentials that bind a
++// quota snapshot to an account.
++func MistralQuotaCredentialsEqual(a, b map[string]any) bool {
++	for _, key := range MistralQuotaIdentityKeys() {
++		if !MistralJSONEqual(a[key], b[key]) {
++			return false
++		}
++	}
++	return true
++}
++
++// StripMistralModelRateLimits removes Mistral scopes from model_rate_limits
++// copy-on-write. Without wallets it removes every "mistral:*" scope.
++func StripMistralModelRateLimits(extra map[string]any, wallets ...string) {
++	limits, ok := extra[modelRateLimitsKey].(map[string]any)
++	if !ok || len(limits) == 0 {
++		return
++	}
++	remove := func(scope string) bool {
++		if len(wallets) == 0 {
++			return strings.HasPrefix(scope, "mistral:")
++		}
++		for _, wallet := range wallets {
++			if scope == "mistral:"+wallet {
++				return true
++			}
++		}
++		return false
++	}
++	cloned := maps.Clone(limits)
++	maps.DeleteFunc(cloned, func(scope string, _ any) bool { return remove(scope) })
++	switch {
++	case len(cloned) == len(limits):
++	case len(cloned) == 0:
++		delete(extra, modelRateLimitsKey)
++	default:
++		extra[modelRateLimitsKey] = cloned
++	}
++}
++
++// StripMistralManagedExtra removes the probe-managed keys and, when
++// stripHolds is true, the Mistral wallet holds.
++func StripMistralManagedExtra(extra map[string]any, stripHolds bool) {
++	if extra == nil {
++		return
++	}
++	for _, key := range MistralManagedExtraKeys {
++		delete(extra, key)
++	}
++	if stripHolds {
++		StripMistralModelRateLimits(extra)
++	}
++}
++
++// mistralAccountIdentitySame reports whether an admin update kept the
++// account's Mistral connection identity.
++func mistralAccountIdentitySame(before, after *Account) bool {
++	if before == nil || after == nil {
++		return before == after
++	}
++	proxyID := func(a *Account) int64 {
++		if a.ProxyID == nil {
++			return -1
++		}
++		return *a.ProxyID
++	}
++	return before.Platform == after.Platform && before.Type == after.Type && proxyID(before) == proxyID(after) &&
++		MistralQuotaCredentialsEqual(before.Credentials, after.Credentials)
++}
++
++// validateMistralPolicyUpdate checks the account mode and API fallback switch
++// that an admin update would leave on a Mistral account. Other platforms pass.
++func validateMistralPolicyUpdate(account *Account, credentials, extra map[string]any) error {
++	if account == nil || account.Platform != PlatformMistral {
++		return nil
++	}
++	merged := *account
++	merged.Credentials, merged.Extra = maps.Clone(account.Credentials), maps.Clone(account.Extra)
++	if merged.Credentials == nil {
++		merged.Credentials = map[string]any{}
++	}
++	if merged.Extra == nil {
++		merged.Extra = map[string]any{}
++	}
++	maps.Copy(merged.Credentials, credentials)
++	maps.Copy(merged.Extra, extra)
++	_, _, err := mistralAccountSettings(&merged)
++	return err
++}
++
++// mistralQuotaProbe validates the billing targets and returns the
++// identity-scoped singleflight key and the probe for QueryUsageForAccount.
++func (s *CNProviderQuotaService) mistralQuotaProbe(ctx context.Context, account *Account, key string) (string, func(context.Context, *Account) (*CNProviderQuotaProbeResult, error), error) {
++	budgetURL, subURL, err := mistralValidatedBillingTargets(s.cfg, account)
++	if err != nil {
++		return "", nil, err
++	}
++	proxyURL, connectionKey := s.resolveProxyURL(ctx, account), MistralQuotaConnectionKey(account)
++	return key + ":" + connectionKey, func(probeCtx context.Context, account *Account) (*CNProviderQuotaProbeResult, error) {
++		return s.queryMistralQuota(probeCtx, account, proxyURL, budgetURL, subURL, connectionKey)
++	}, nil
++}
++
++// queryMistralQuota reads both billing endpoints concurrently and persists
++// the wallet snapshot with a compare-and-swap on the connection identity.
++func (s *CNProviderQuotaService) queryMistralQuota(probeCtx context.Context, account *Account, proxyURL, budgetURL, subURL, connectionKey string) (*CNProviderQuotaProbeResult, error) {
++	callCtx, cancelCall := context.WithTimeout(probeCtx, cnQuotaUpstreamTimeout)
++	defer cancelCall()
++	type observation struct {
++		status int
++		body   []byte
++	}
++	fetch := func(targetURL string, out chan<- observation) {
++		var obs observation
++		defer func() { out <- obs }()
++		req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(callCtx), http.MethodGet, targetURL, nil)
++		if err != nil {
++			return
++		}
++		req.Header.Set("Authorization", "Bearer "+account.GetCredential("api_key"))
++		req.Header.Set("Accept", "application/json")
++		account.ApplyHeaderOverrides(callCtx, req.Header)
++		resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 1))
++		if resp == nil {
++			return
++		}
++		defer resp.Body.Close()
++		obs.status = resp.StatusCode
++		if err == nil && callCtx.Err() == nil && resp.StatusCode == http.StatusOK {
++			stop := context.AfterFunc(callCtx, func() { _ = resp.Body.Close() })
++			body, readErr := io.ReadAll(io.LimitReader(resp.Body, cnQuotaMaxBodyBytes+1))
++			stop()
++			if readErr == nil && len(body) <= cnQuotaMaxBodyBytes {
++				obs.body = body
++			}
++		}
++	}
++	budgetCh, subCh := make(chan observation, 1), make(chan observation, 1)
++	go fetch(budgetURL, budgetCh)
++	go fetch(subURL, subCh)
++	budgetObs, subObs := <-budgetCh, <-subCh
++	if err := callCtx.Err(); err != nil {
++		return nil, err
++	}
++	type budgetDetail struct {
++		UsagePercentage *float64 `json:"usage_percentage"`
++		InitialBudget   *float64 `json:"initial_budget"`
++		ResetAt         *string  `json:"reset_at"`
++		PAYGEnabled     *bool    `json:"payg_enabled"`
++	}
++	var budget struct {
++		Vibe *budgetDetail `json:"vibe_budget"`
++		API  *budgetDetail `json:"api_budget"`
++	}
++	budgetParsed := budgetObs.status == http.StatusOK && len(budgetObs.body) > 0 && json.Unmarshal(budgetObs.body, &budget) == nil
++	if !budgetParsed {
++		budget.Vibe, budget.API = nil, nil
++	}
++	var subscription struct {
++		API  *bool `json:"payg_enabled"`
++		Vibe *bool `json:"vibe_payg_enabled"`
++	}
++	if subObs.status != http.StatusOK || json.Unmarshal(subObs.body, &subscription) != nil {
++		subscription.API, subscription.Vibe = nil, nil
++	}
++	now := time.Now().UTC()
++	result := &CNProviderQuotaProbeResult{
++		Provider: PlatformMistral, Source: "billing", FetchedAt: now.Unix(), StatusCode: budgetObs.status,
++		CredentialValid: budgetObs.status != http.StatusUnauthorized && subObs.status != http.StatusUnauthorized,
++	}
++	if !result.CredentialValid {
++		result.StatusCode, result.Error = http.StatusUnauthorized, "Authentication failed (HTTP 401)"
++		return result, nil
++	}
++	updates := make(map[string]any, len(MistralManagedExtraKeys))
++	var recovered []string
++	parsedWallets := 0
++	for _, wallet := range mistralWallets {
++		detail, subPayG := budget.Vibe, subscription.Vibe
++		if wallet == "api" {
++			detail, subPayG = budget.API, subscription.API
++		}
++		paygKey := mistralWalletKey(wallet, "payg_enabled")
++		if subPayG != nil {
++			updates[paygKey] = *subPayG
++		}
++		valid := detail != nil && detail.UsagePercentage != nil && detail.InitialBudget != nil
++		used, initial, reset := 0.0, 0.0, ""
++		if valid {
++			used, initial = *detail.UsagePercentage, *detail.InitialBudget
++			valid = !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 && !math.IsNaN(initial) && !math.IsInf(initial, 0) && initial >= 0
++		}
++		if valid && detail.ResetAt != nil && *detail.ResetAt != "" {
++			timestamp, err := time.Parse(time.RFC3339Nano, *detail.ResetAt)
++			valid, reset = err == nil, timestamp.UTC().Format(time.RFC3339Nano)
++		}
++		if !valid {
++			if detail == nil && budgetParsed {
++				// The wallet disappeared from a valid budget reply: clear it.
++				for _, field := range []string{"used_percent", "initial_budget", "reset_at", "payg_enabled"} {
++					if field != "payg_enabled" || subPayG == nil {
++						updates[mistralWalletKey(wallet, field)] = nil
++					}
++				}
++			}
++			continue
++		}
++		parsedWallets++
++		payg := subPayG
++		if payg == nil {
++			payg = detail.PAYGEnabled
++		}
++		updates[mistralWalletKey(wallet, "used_percent")] = used
++		updates[mistralWalletKey(wallet, "initial_budget")] = initial
++		updates[mistralWalletKey(wallet, "reset_at")] = nil
++		if reset != "" {
++			updates[mistralWalletKey(wallet, "reset_at")] = reset
++		}
++		if payg != nil {
++			updates[paygKey] = *payg
++		}
++		if initial > 0 {
++			result.Tiers = append(result.Tiers, CNQuotaTier{Window: wallet, UsedPercent: used, ResetAt: reset})
++		}
++		if (initial > 0 && used < 100) || (payg != nil && *payg) {
++			recovered = append(recovered, wallet)
++		}
++	}
++	if parsedWallets == 0 {
++		result.Error = "Mistral billing data is unavailable"
++		return result, nil
++	}
++	result.Success = true
++	repository, ok := s.accountRepo.(mistralQuotaRepository)
++	if !ok {
++		return result, nil
++	}
++	updates["mistral_usage_updated_at"] = now.Format(time.RFC3339Nano)
++	err := repository.UpdateMistralQuotaSnapshot(probeCtx, account, MistralQuotaSnapshot{ConnectionKey: connectionKey, ObservedAt: now, Updates: updates, RecoveredWallets: recovered})
++	switch {
++	case errors.Is(err, ErrMistralQuotaSnapshotStale), errors.Is(err, ErrAccountNotFound):
++		return result, nil
++	case err != nil:
++		return nil, fmt.Errorf("save Mistral quota: %w", err)
++	}
++	account.Extra = maps.Clone(account.Extra)
++	if account.Extra == nil {
++		account.Extra = make(map[string]any, len(updates))
++	}
++	for key, value := range updates {
++		if value == nil {
++			delete(account.Extra, key)
++		} else {
++			account.Extra[key] = value
++		}
++	}
++	if len(recovered) > 0 {
++		StripMistralModelRateLimits(account.Extra, recovered...)
++	}
++	result.Persisted = true
++	return result, nil
++}
++
++// resetMistralQuota resets the local quota counters. Then it clears the
++// Mistral budget snapshot and all model rate limits.
++func (s *adminServiceImpl) resetMistralQuota(ctx context.Context, id int64) error {
++	if err := s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id); err != nil {
++		return err
++	}
++	if resetter, ok := s.accountRepo.(mistralQuotaRepository); ok {
++		return resetter.ClearMistralQuotaState(ctx, id)
++	}
++	return nil
++}
+diff --git a/backend/internal/service/model_rate_limit.go b/backend/internal/service/model_rate_limit.go
+index 2cb60dc..6895671 100644
+--- a/backend/internal/service/model_rate_limit.go
++++ b/backend/internal/service/model_rate_limit.go
+@@ -41,6 +41,11 @@ func (a *Account) getRateLimitRemainingForKey(key string) time.Duration {
+ }
+ 
+ func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedModel string) bool {
++	if a != nil && a.Platform == PlatformMistral {
++		if mode, _, _, _, err := a.mistralLane(time.Now()); err != nil || mode == "" {
++			return true
++		}
++	}
+ 	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
+ 		if a.isRateLimitActiveForKey(key) {
+ 			return true
+@@ -57,6 +62,11 @@ func (a *Account) GetModelRateLimitRemainingTime(requestedModel string) time.Dur
+ 
+ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context, requestedModel string) time.Duration {
+ 	remaining := time.Duration(0)
++	if a != nil && a.Platform == PlatformMistral {
++		if mode, _, blockedUntil, _, err := a.mistralLane(time.Now()); err == nil && mode == "" && blockedUntil.After(time.Now()) {
++			remaining = time.Until(blockedUntil)
++		}
++	}
+ 	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
+ 		if keyRemaining := a.getRateLimitRemainingForKey(key); keyRemaining > remaining {
+ 			remaining = keyRemaining
+@@ -93,6 +103,11 @@ func (a *Account) activeModelRateLimitDiagnostic(ctx context.Context, requestedM
+ 	}
+ 	best := modelRateLimitDiagnostic{}
+ 	found := false
++	if a.Platform == PlatformMistral {
++		if diag, ok := a.mistralRateLimitDiagnostic(time.Now()); ok {
++			best, found = diag, true
++		}
++	}
+ 	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
+ 		remaining := a.getRateLimitRemainingForKey(key)
+ 		if remaining <= 0 {
+@@ -130,6 +145,8 @@ var modelRateLimitDiagnosticReasonPrefixes = []string{
+ 	clineCreditsReason,
+ 	commandCodeSpendLimitReason,
+ 	bedrockThrottlingReason,
++	mistralUpstreamLimitReason,
++	mistralBudgetExhaustedReason,
+ }
+ 
+ // normalizeModelRateLimitDiagnosticReason 把持久化 reason 收敛到受控集合：
+diff --git a/backend/internal/service/ratelimit_service.go b/backend/internal/service/ratelimit_service.go
+index c7fa4bb..60c7b7e 100644
+--- a/backend/internal/service/ratelimit_service.go
++++ b/backend/internal/service/ratelimit_service.go
+@@ -424,6 +424,11 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
+ 			return false
+ 		}
+ 	}
++	if account.Platform == PlatformMistral && (statusCode == http.StatusPaymentRequired || statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests) {
++		if s.handleMistralUpstreamError(ctx, account, parseMistralError(statusCode, headers, responseBody, account)) {
++			return false
++		}
++	}
+ 	if account.IsBedrock() {
+ 		if handled, disable := s.handleBedrockUpstreamError(ctx, account, statusCode, upstreamMsg, firstRequestedModel(requestedModel)); handled {
+ 			return disable

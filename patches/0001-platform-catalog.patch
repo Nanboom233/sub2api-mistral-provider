@@ -1,0 +1,982 @@
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index 83e6386..49c31e0 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -2233,6 +2233,7 @@ func setDefaults() {
+ 		"opencode.ai",
+ 		"ollama.com",
+ 		"www.ollama.com",
++		"api.mistral.ai",
+ 		"generativelanguage.googleapis.com",
+ 		"cloudcode-pa.googleapis.com",
+ 		"*.openai.azure.com",
+diff --git a/backend/internal/domain/constants.go b/backend/internal/domain/constants.go
+index c24f7d6..66a7852 100644
+--- a/backend/internal/domain/constants.go
++++ b/backend/internal/domain/constants.go
+@@ -40,6 +40,7 @@ const (
+ 	PlatformCline = "cline"
+ 	// PlatformOllamaCloud 是 Ollama Cloud 订阅制聚合上游（多协议 API Key 网关）。
+ 	PlatformOllamaCloud = "ollama_cloud"
++	PlatformMistral     = "mistral"
+ 	PlatformComposite   = "composite"
+ )
+ 
+diff --git a/backend/internal/domain/platforms.go b/backend/internal/domain/platforms.go
+index 87e39d5..e1c481c 100644
+--- a/backend/internal/domain/platforms.go
++++ b/backend/internal/domain/platforms.go
+@@ -50,6 +50,7 @@ var platformList = []PlatformSpec{
+ 	{ID: PlatformCline, DisplayName: "Cline", Gateway: PlatformGatewayOpenAI},
+ 	// Ollama Cloud 定价目录没有 ollama 条目，LiteLLMProvider 留空（不支持从定价目录同步模型）。
+ 	{ID: PlatformOllamaCloud, DisplayName: "Ollama Cloud", Gateway: PlatformGatewayOpenAI},
++	{ID: PlatformMistral, DisplayName: "Mistral", Gateway: PlatformGatewayOpenAI, LiteLLMProvider: "mistral"},
+ }
+ 
+ var platformIndex = func() map[string]int {
+diff --git a/backend/internal/domain/platforms_test.go b/backend/internal/domain/platforms_test.go
+index 3696db6..aaff7c4 100644
+--- a/backend/internal/domain/platforms_test.go
++++ b/backend/internal/domain/platforms_test.go
+@@ -15,6 +15,7 @@ var (
+ 		PlatformCommandCode,
+ 		PlatformCline,
+ 		PlatformOllamaCloud,
++		PlatformMistral,
+ 	}
+ 	legacyCompositePrecedence = []string{
+ 		PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok,
+@@ -22,12 +23,14 @@ var (
+ 		PlatformCommandCode,
+ 		PlatformCline,
+ 		PlatformOllamaCloud,
++		PlatformMistral,
+ 	}
+ 	legacyOpenAIGateway = []string{
+ 		PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo,
+ 		PlatformCommandCode,
+ 		PlatformCline,
+ 		PlatformOllamaCloud,
++		PlatformMistral,
+ 	}
+ 	legacyCNProviders    = []string{PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax}
+ 	legacyLiteLLMByPlatf = map[string]string{
+@@ -35,6 +38,7 @@ var (
+ 		PlatformAntigravity: "anthropic", PlatformGrok: "xai", PlatformKimi: "moonshot",
+ 		PlatformZhipu: "zhipu", PlatformDeepseek: "deepseek", PlatformMiniMax: "minimax",
+ 		PlatformOpenCodeGo: "opencode-go", PlatformTypeSafe: "typesafe", PlatformCommandCode: "", PlatformCline: "", PlatformOllamaCloud: "",
++		PlatformMistral: "mistral",
+ 	}
+ )
+ 
+diff --git a/backend/internal/handler/admin/account_handler.go b/backend/internal/handler/admin/account_handler.go
+index 0700da6..775f9bf 100644
+--- a/backend/internal/handler/admin/account_handler.go
++++ b/backend/internal/handler/admin/account_handler.go
+@@ -2982,6 +2982,14 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
+ 		return
+ 	}
+ 
++	if account.Platform == service.PlatformMistral && len(account.GetModelMapping()) == 0 {
++		models := make([]claude.Model, 0, len(service.DefaultMistralModelIDs()))
++		for _, id := range service.DefaultMistralModelIDs() {
++			models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id})
++		}
++		response.Success(c, models)
++		return
++	}
+ 	// TypeSafe accounts serve only the native System One model.
+ 	if account.IsTypeSafe() {
+ 		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
+diff --git a/backend/internal/handler/gateway_handler.go b/backend/internal/handler/gateway_handler.go
+index 1b5bd2f..353d202 100644
+--- a/backend/internal/handler/gateway_handler.go
++++ b/backend/internal/handler/gateway_handler.go
+@@ -1469,6 +1469,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
+ 		writeModelsList(c, platform, service.DefaultOllamaCloudModelIDs())
+ 		return
+ 	}
++	if platform == service.PlatformMistral {
++		writeModelsList(c, platform, defaultModelIDsForPlatform(platform))
++		return
++	}
+ 
+ 	writeModelsListResponse(c, claude.DefaultModels)
+ }
+@@ -1564,7 +1568,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
+ 		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
+ 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
+ 			// default 分支是 Claude 列表），composite 下只暴露账号映射键。
+-			if _, ok := schedulablePlatforms[platform]; ok && !service.IsMultiProtocolAPIKeyProvider(platform) {
++			if _, ok := schedulablePlatforms[platform]; ok && (!service.IsMultiProtocolAPIKeyProvider(platform) || platform == service.PlatformMistral) {
+ 				platformModels = defaultModelIDsForPlatform(platform)
+ 			}
+ 		}
+@@ -1760,6 +1764,8 @@ func defaultModelIDsForPlatform(platform string) []string {
+ 		return []string{"jev-latest"}
+ 	case service.PlatformOllamaCloud:
+ 		return service.DefaultOllamaCloudModelIDs()
++	case service.PlatformMistral:
++		return service.DefaultMistralModelIDs()
+ 	case service.PlatformComposite:
+ 		ids := make([]string, 0)
+ 		seen := make(map[string]struct{})
+diff --git a/backend/internal/model/error_passthrough_rule_test.go b/backend/internal/model/error_passthrough_rule_test.go
+index fdcdfb9..88e0a27 100644
+--- a/backend/internal/model/error_passthrough_rule_test.go
++++ b/backend/internal/model/error_passthrough_rule_test.go
+@@ -22,5 +22,6 @@ func TestAllPlatformsIncludesEveryConcretePlatform(t *testing.T) {
+ 		"command_code",
+ 		"cline",
+ 		"ollama_cloud",
++		"mistral",
+ 	}, AllPlatforms())
+ }
+diff --git a/backend/internal/server/api_contract_test.go b/backend/internal/server/api_contract_test.go
+index f95437e..b7da7eb 100644
+--- a/backend/internal/server/api_contract_test.go
++++ b/backend/internal/server/api_contract_test.go
+@@ -866,7 +866,7 @@ func TestAPIContracts(t *testing.T) {
+ 					"force_email_on_third_party_signup": false,
+ 					"default_concurrency": 5,
+ 					"default_balance": 1.25,
+-					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"ollama_cloud":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
++					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"mistral":{"daily":null,"weekly":null,"monthly":null},"ollama_cloud":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
+ 					"auth_source_default_email_platform_quotas": null,
+ 					"auth_source_default_github_platform_quotas": null,
+ 					"auth_source_default_google_platform_quotas": null,
+@@ -1192,7 +1192,7 @@ func TestAPIContracts(t *testing.T) {
+ 					"purchase_subscription_url": "",
+ 					"table_default_page_size": 20,
+ 					"table_page_size_options": [10, 20, 50],
+-					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"ollama_cloud":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
++					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"cline":{"daily":null,"weekly":null,"monthly":null},"command_code":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"minimax":{"daily":null,"weekly":null,"monthly":null},"mistral":{"daily":null,"weekly":null,"monthly":null},"ollama_cloud":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"opencode_go":{"daily":null,"weekly":null,"monthly":null},"typesafe":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
+ 					"auth_source_default_email_platform_quotas": null,
+ 					"auth_source_default_github_platform_quotas": null,
+ 					"auth_source_default_google_platform_quotas": null,
+diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
+index b1d4899..397112a 100644
+--- a/backend/internal/service/account.go
++++ b/backend/internal/service/account.go
+@@ -1727,6 +1727,9 @@ func (a *Account) GetAPIProtocol() string {
+ 	case APIProtocolAdaptive:
+ 		return APIProtocolAdaptive
+ 	case APIProtocolAnthropic:
++		if a.Platform == PlatformMistral {
++			break
++		}
+ 		return APIProtocolAnthropic
+ 	case APIProtocolResponses:
+ 		if a.SupportsNativeCNResponses() {
+diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
+index 3ccf2b6..1cce1d6 100644
+--- a/backend/internal/service/billing_service.go
++++ b/backend/internal/service/billing_service.go
+@@ -1235,6 +1235,12 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 	if modelLower == "jev-latest" {
+ 		return s.fallbackPrices["jev-latest"]
+ 	}
++	// Check Mistral pricing before the Ollama Cloud "mistral-large-3" match below.
++	// Official "mistral-large-3" and "ft:mistral-*" names use Mistral catalog or fallback prices.
++	// isMistralModel rejects Ollama Cloud names with ":" so they reach the Ollama Cloud rule.
++	if pricing := s.mistralFallbackPricing(modelLower); pricing != nil {
++		return pricing
++	}
+ 
+ 	// 按模型系列匹配
+ 	if claude.IsFable52(modelLower) {
+@@ -1634,6 +1640,9 @@ func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
+ 		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && !pricing.TokenPricingAbsent {
+ 			return true
+ 		}
++		if s.mistralIdentifiedPricing(model) != nil {
++			return true
++		}
+ 	}
+ 	pricing, ok := s.fallbackPrices[model]
+ 	return ok && pricing != nil
+@@ -1654,6 +1663,9 @@ func (s *BillingService) HasIdentifiedPositiveTokenPricing(model string) bool {
+ 		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && !pricing.TokenPricingAbsent {
+ 			return pricing.InputCostPerToken > 0 || pricing.OutputCostPerToken > 0
+ 		}
++		if pricing := s.mistralIdentifiedPricing(model); pricing != nil {
++			return pricing.InputCostPerToken > 0 || pricing.OutputCostPerToken > 0
++		}
+ 	}
+ 	pricing, ok := s.fallbackPrices[model]
+ 	return ok && pricing != nil && (pricing.InputPricePerToken > 0 || pricing.OutputPricePerToken > 0)
+diff --git a/backend/internal/service/channel_service_test.go b/backend/internal/service/channel_service_test.go
+index 5300f71..43cb86d 100644
+--- a/backend/internal/service/channel_service_test.go
++++ b/backend/internal/service/channel_service_test.go
+@@ -2127,7 +2127,7 @@ func TestMatchingPlatforms(t *testing.T) {
+ 		{"anthropic returns itself", PlatformAnthropic, []string{PlatformAnthropic}},
+ 		{"gemini returns itself", PlatformGemini, []string{PlatformGemini}},
+ 		{"openai returns itself", PlatformOpenAI, []string{PlatformOpenAI}},
+-		{"composite returns concrete platforms", PlatformComposite, []string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud}},
++		{"composite returns concrete platforms", PlatformComposite, []string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud, PlatformMistral}},
+ 	}
+ 
+ 	for _, tt := range tests {
+diff --git a/backend/internal/service/composite_platform.go b/backend/internal/service/composite_platform.go
+index 7329aa6..b3d4040 100644
+--- a/backend/internal/service/composite_platform.go
++++ b/backend/internal/service/composite_platform.go
+@@ -247,6 +247,8 @@ func DetectModelPlatform(model string) (string, bool) {
+ 			return PlatformDeepseek, true
+ 		case "minimax":
+ 			return PlatformMiniMax, true
++		case "mistral":
++			return PlatformMistral, true
+ 		case "typesafe", "jev":
+ 			return PlatformTypeSafe, true
+ 		}
+@@ -293,6 +295,8 @@ func DetectModelPlatform(model string) (string, bool) {
+ 		return PlatformMiniMax, true
+ 	case normalized == "jev-latest" || strings.HasPrefix(normalized, "jev-"):
+ 		return PlatformTypeSafe, true
++	case isMistralModel(normalized):
++		return PlatformMistral, true
+ 	default:
+ 		return "", false
+ 	}
+diff --git a/backend/internal/service/composite_platform_test.go b/backend/internal/service/composite_platform_test.go
+index 83212fe..e680a0c 100644
+--- a/backend/internal/service/composite_platform_test.go
++++ b/backend/internal/service/composite_platform_test.go
+@@ -317,7 +317,7 @@ func TestCompositeGroupSchedulerHasAllCanonicalPlatformBuckets(t *testing.T) {
+ 		platforms = append(platforms, platform)
+ 	}
+ 	require.ElementsMatch(t,
+-		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud},
++		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud, PlatformMistral},
+ 		platforms,
+ 	)
+ }
+diff --git a/backend/internal/service/domain_constants.go b/backend/internal/service/domain_constants.go
+index 310014e..fd55322 100644
+--- a/backend/internal/service/domain_constants.go
++++ b/backend/internal/service/domain_constants.go
+@@ -54,6 +54,7 @@ const (
+ 	PlatformCline       = domain.PlatformCline
+ 	// PlatformOllamaCloud 是 Ollama Cloud 订阅制聚合上游。
+ 	PlatformOllamaCloud = domain.PlatformOllamaCloud
++	PlatformMistral     = domain.PlatformMistral
+ 	PlatformComposite   = domain.PlatformComposite
+ 	// PlatformKiro is retained for unsupported-platform threshold tests and legacy
+ 	// account rows. Scheduling-threshold evaluation never pauses kiro accounts.
+diff --git a/backend/internal/service/mistral.go b/backend/internal/service/mistral.go
+new file mode 100644
+index 0000000..70b290b
+--- /dev/null
++++ b/backend/internal/service/mistral.go
+@@ -0,0 +1,581 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
++	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
++	"github.com/tidwall/gjson"
++	"go.uber.org/zap"
++)
++
++const (
++	mistralModeVibeHTTP          = "vibe_http"
++	mistralModeVibeACP           = "vibe_acp"
++	mistralBaseURL               = "https://api.mistral.ai/v1"
++	mistralDefaultWalletCooldown = 6 * time.Hour
++	mistralMaxWalletCooldown     = 32 * 24 * time.Hour
++	mistralUpstreamLimitReason   = "mistral_upstream_limit"
++	mistralBudgetExhaustedReason = "mistral_budget_exhausted"
++	mistralBudgetScopeKey        = "mistral:budget"
++)
++
++// mistralWallets are the two Mistral budgets. Snapshot keys use
++// mistral_<wallet>_<field>; cooldown scopes use mistral:<wallet>.
++var mistralWallets = [2]string{"vibe", "api"}
++
++func mistralWalletKey(wallet, field string) string { return "mistral_" + wallet + "_" + field }
++
++// MistralRateLimitScopeKeys lists every model_rate_limits scope that Mistral
++// owns, so that identity changes can clear them.
++var MistralRateLimitScopeKeys = []string{"mistral:shared", "mistral:vibe", "mistral:api", "mistral:overage"}
++
++var mistralModelPrefixes = []string{"mistral-", "ministral-", "codestral", "devstral", "magistral", "pixtral", "mixtral", "open-mistral-", "open-mixtral-", "voxtral"}
++
++// isMistralModel reports whether a lowercase model name belongs to a Mistral family.
++// It rejects third-party models and names with ":" unless they start with "ft:".
++// This filter protects Ollama Cloud pricing checks for models such as "mistral-large-3:675b" and "devstral:24b".
++// It also keeps those models out of Mistral composite pools.
++func isMistralModel(normalized string) bool {
++	if strings.HasPrefix(normalized, "ft:") {
++		normalized = strings.TrimPrefix(normalized, "ft:")
++	} else if strings.Contains(normalized, ":") {
++		return false
++	}
++	for _, prefix := range mistralModelPrefixes {
++		if strings.HasPrefix(normalized, prefix) {
++			return true
++		}
++	}
++	return false
++}
++
++var defaultMistralModelIDs = []string{
++	"mistral-small-latest", "mistral-large-latest", "mistral-medium-latest", "devstral-latest", "codestral-latest",
++	"mistral-vibe-cli-latest", "mistral-large-4", "mistral-small-2603", "magistral-medium-latest", "magistral-small-latest",
++	"devstral-small-latest", "pixtral-large-latest", "ministral-14b-latest", "ministral-8b-latest", "ministral-3b-latest",
++	"open-mistral-nemo", "voxtral-small-latest",
++}
++
++// DefaultMistralModelIDs returns the Mistral chat models listed when an
++// account has no model mapping.
++func DefaultMistralModelIDs() []string { return slices.Clone(defaultMistralModelIDs) }
++
++// mistralFamilyPrices is the offline price list (USD per million tokens),
++// used only when the live LiteLLM catalog has no mistral/<model> entry.
++// Cache reads cost 10% of input. Longer prefixes come first.
++var mistralFamilyPrices = []struct {
++	prefix        string
++	input, output float64
++}{
++	{"magistral-medium", 2, 5}, {"magistral-small", .5, 1.5}, {"devstral-small", .1, .3}, {"devstral", .4, 2},
++	{"pixtral-large", 2, 6}, {"pixtral", .15, .15}, {"ministral-14b", .2, .2}, {"ministral-8b", .15, .15},
++	{"ministral", .1, .1}, {"mistral-large", .7, 2.1}, {"mistral-medium", 1.5, 7.5}, {"mistral-vibe-cli", 1.5, 7.5},
++	{"mistral-small", .15, .6}, {"codestral", .3, .9}, {"voxtral", .1, .3}, {"", .15, .15},
++}
++
++// mistralIdentifiedPricing returns an identified LiteLLM "mistral/<model>" token price card.
++// It does not use offline mistralFamilyPrices prefix guesses.
++func (s *BillingService) mistralIdentifiedPricing(model string) *LiteLLMModelPricing {
++	if s == nil || s.pricingService == nil {
++		return nil
++	}
++	bare := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "mistral/")
++	if !isMistralModel(bare) {
++		return nil
++	}
++	if live := s.pricingService.GetIdentifiedModelPricing("mistral/" + bare); live != nil && !live.TokenPricingAbsent {
++		return live
++	}
++	return nil
++}
++
++// mistralFallbackPricing prices Mistral-owned models. LiteLLM keys Mistral
++// prices only as "mistral/<model>", which the shared lookup never tries.
++func (s *BillingService) mistralFallbackPricing(model string) *ModelPricing {
++	model = strings.TrimPrefix(model, "mistral/")
++	if !isMistralModel(model) {
++		return nil
++	}
++	if live := s.mistralIdentifiedPricing(model); live != nil {
++		return &ModelPricing{InputPricePerToken: live.InputCostPerToken, OutputPricePerToken: live.OutputCostPerToken, CacheReadPricePerToken: live.CacheReadInputTokenCost}
++	}
++	base := strings.TrimPrefix(model, "ft:")
++	for _, family := range mistralFamilyPrices {
++		if strings.HasPrefix(base, family.prefix) {
++			return &ModelPricing{InputPricePerToken: family.input * 1e-6, OutputPricePerToken: family.output * 1e-6, CacheReadPricePerToken: family.input * 1e-7}
++		}
++	}
++	return nil
++}
++
++// mistralModelMetadata returns the synced upstream metadata for model, if the
++// admin has synced the account's model catalog.
++func mistralModelMetadata(account *Account, model string) (UpstreamModelMetadata, bool) {
++	if account == nil {
++		return UpstreamModelMetadata{}, false
++	}
++	return account.GetUpstreamModelMetadata(strings.TrimPrefix(model, "mistral/"))
++}
++
++var mistralEffortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
++
++// mistralCoerceEffort maps a requested reasoning effort onto the levels that
++// the synced metadata declares. ok=false means the field must be removed.
++// Without metadata the effort passes through unchanged.
++func mistralCoerceEffort(meta UpstreamModelMetadata, known bool, effort string) (string, bool) {
++	effort = strings.ToLower(strings.TrimSpace(effort))
++	if !known || effort == "" {
++		return effort, effort != ""
++	}
++	if meta.Reasoning != nil && !*meta.Reasoning {
++		return "", false
++	}
++	levels := meta.SupportedReasoningLevels
++	if len(levels) == 0 || slices.Contains(levels, effort) {
++		return effort, true
++	}
++	want := slices.Index(mistralEffortOrder, effort)
++	best, bestDistance := "", len(mistralEffortOrder)
++	for _, level := range levels {
++		if rank := slices.Index(mistralEffortOrder, level); rank >= 0 && want >= 0 {
++			if distance := max(rank-want, want-rank); distance < bestDistance {
++				best, bestDistance = level, distance
++			}
++		}
++	}
++	return best, best != ""
++}
++
++// mistralModelCard builds the vibe-acp capability card from synced metadata.
++func mistralModelCard(meta UpstreamModelMetadata) acpModelCard {
++	card := acpModelCard{MaxContextLength: 262144, SupportsImages: true, Reasoning: true}
++	if meta.ContextWindow > 0 {
++		card.MaxContextLength = int(meta.ContextWindow)
++	}
++	if len(meta.InputModalities) > 0 {
++		card.SupportsImages = slices.Contains(meta.InputModalities, "image")
++	}
++	if meta.Reasoning != nil {
++		card.Reasoning = *meta.Reasoning
++	}
++	return card
++}
++
++// mistralAccountSettings reads and validates the account mode and the API
++// fallback switch.
++func mistralAccountSettings(a *Account) (mode string, allowFallback bool, err error) {
++	if a == nil || a.Type != AccountTypeAPIKey {
++		return "", false, errors.New("Mistral requires an API key account")
++	}
++	mode = mistralModeVibeHTTP
++	if raw, exists := a.Credentials["account_mode"]; exists {
++		value, ok := raw.(string)
++		if !ok {
++			return "", false, errors.New("Mistral account mode requires a string")
++		}
++		if value = strings.TrimSpace(value); value != "" {
++			mode = value
++		}
++	}
++	switch mode {
++	case mistralModeVibeHTTP, mistralModeVibeACP, AccountModePayG:
++	default:
++		return "", false, errors.New("invalid Mistral account mode")
++	}
++	if raw, exists := a.Extra["allow_api_fallback"]; exists {
++		value, ok := raw.(bool)
++		if !ok {
++			return "", false, errors.New("Mistral API fallback requires a Boolean")
++		}
++		allowFallback = value
++	}
++	return mode, allowFallback, nil
++}
++
++// mistralLane selects the active account mode from wallet cooldowns and the latest budget snapshot.
++// It returns "" when blocked, plus 402 fallback eligibility, the next eligible time, and the blocking scope.
++func (a *Account) mistralLane(now time.Time) (mode string, canFallback bool, blockedUntil time.Time, blockedScope string, err error) {
++	mode, allowFallback, err := mistralAccountSettings(a)
++	if err != nil {
++		return "", false, time.Time{}, "", err
++	}
++	reset := func(scope string) time.Time {
++		if at := a.modelRateLimitResetAt("mistral:" + scope); at != nil && at.After(now) {
++			return *at
++		}
++		return time.Time{}
++	}
++	shared, overage := reset("shared"), reset("overage")
++	walletUntil := [2]time.Time{reset("vibe"), reset("api")}
++	walletScope := [2]string{"mistral:vibe", "mistral:api"}
++	for i, wallet := range mistralWallets {
++		extend := func(until time.Time, scope string) {
++			if until.After(walletUntil[i]) {
++				walletUntil[i] = until
++				walletScope[i] = scope
++			}
++		}
++		payg, paygKnown := a.Extra[mistralWalletKey(wallet, "payg_enabled")].(bool)
++		resetAt := a.getExtraTime(mistralWalletKey(wallet, "reset_at"))
++		snapshotExpired := !resetAt.IsZero() && !resetAt.After(now)
++		initialRaw, hasInitial := a.Extra[mistralWalletKey(wallet, "initial_budget")]
++		hasInitial = hasInitial && initialRaw != nil
++		initialBudget := parseExtraFloat64(initialRaw)
++		percentRaw, hasPercent := a.Extra[mistralWalletKey(wallet, "used_percent")]
++		hasPercent = hasPercent && percentRaw != nil
++		exhausted := hasPercent && parseExtraFloat64(percentRaw) >= 100 && !snapshotExpired
++		if hasInitial && initialBudget <= 0 && paygKnown && !payg {
++			until := resetAt
++			if !until.After(now) {
++				until = now.Add(mistralDefaultWalletCooldown)
++			}
++			extend(until, mistralBudgetScopeKey)
++			continue
++		}
++		if exhausted && !payg {
++			until := resetAt
++			if updatedAt := a.getExtraTime("mistral_usage_updated_at"); until.IsZero() && !updatedAt.IsZero() && updatedAt.Add(15*time.Minute).After(now) {
++				until = updatedAt.Add(15 * time.Minute)
++			}
++			extend(until, mistralBudgetScopeKey)
++		}
++		if !overage.IsZero() && ((hasInitial && initialBudget <= 0) || exhausted || (!hasPercent && !hasInitial)) {
++			overageUntil := overage
++			if resetAt.After(now) && resetAt.Before(overageUntil) {
++				overageUntil = resetAt
++			}
++			extend(overageUntil, "mistral:overage")
++		}
++	}
++	vibe, api := walletUntil[0], walletUntil[1]
++	apiEligible := shared.IsZero() && api.IsZero()
++	canFallback = allowFallback && apiEligible
++	switch {
++	case !shared.IsZero():
++		return "", false, shared, "mistral:shared", nil
++	case mode == AccountModePayG && apiEligible:
++		return AccountModePayG, canFallback, time.Time{}, "", nil
++	case mode == AccountModePayG:
++		return "", false, api, walletScope[1], nil
++	case vibe.IsZero():
++		return mode, canFallback, time.Time{}, "", nil
++	case canFallback:
++		return AccountModePayG, true, time.Time{}, "", nil
++	case allowFallback && api.Before(vibe):
++		return "", false, api, walletScope[1], nil
++	default:
++		return "", false, vibe, walletScope[0], nil
++	}
++}
++
++// mistralRateLimitDiagnostic reports the active Mistral rate limit or budget block for scheduler diagnostics.
++func (a *Account) mistralRateLimitDiagnostic(now time.Time) (modelRateLimitDiagnostic, bool) {
++	mode, _, blockedUntil, scope, err := a.mistralLane(now)
++	if err != nil || mode != "" || !blockedUntil.After(now) {
++		return modelRateLimitDiagnostic{}, false
++	}
++	reason := mistralBudgetExhaustedReason
++	if scope != mistralBudgetScopeKey {
++		reason = normalizeModelRateLimitDiagnosticReason(a.modelRateLimitReason(scope))
++	}
++	return modelRateLimitDiagnostic{Scope: scope, Reason: reason, Remaining: blockedUntil.Sub(now)}, true
++}
++
++// mistralRequestState is shared by every hop of one Mistral forward, so that
++// usage, first-token time, and fallback decisions survive lane changes.
++type mistralRequestState struct {
++	mu                sync.Mutex
++	started           time.Time
++	turn              acpTurnResult
++	firstTokenMs      *int
++	model             string
++	upstreamModel     string
++	usedACP           bool
++	returnedHTTPError bool
++	accountTest       bool
++	retry             atomic.Bool
++	walletFallback    atomic.Bool
++}
++
++func (s *mistralRequestState) recordFirstToken(milliseconds int) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.firstTokenMs == nil {
++		s.firstTokenMs = &milliseconds
++	}
++}
++
++type mistralRequestStateKey struct{}
++
++// openAIUpstreamRetryKey caps the shared connection-reset retry at one per
++// Mistral forward. A wallet fallback re-enters the send path with the same
++// context, and the shared per-call flag would otherwise allow a second retry.
++type openAIUpstreamRetryKey struct{}
++
++func withMistralRequestState(ctx context.Context, state *mistralRequestState) context.Context {
++	ctx = context.WithValue(ctx, openAIUpstreamRetryKey{}, &state.retry)
++	return context.WithValue(ctx, mistralRequestStateKey{}, state)
++}
++
++func ensureMistralRequestState(ctx context.Context, body []byte) (context.Context, *mistralRequestState) {
++	if state, ok := ctx.Value(mistralRequestStateKey{}).(*mistralRequestState); ok {
++		return ctx, state
++	}
++	state := &mistralRequestState{started: time.Now(), model: gjson.GetBytes(body, "model").String()}
++	return withMistralRequestState(ctx, state), state
++}
++
++func validateMistralResponsesHistory(body []byte) error {
++	prev := gjson.GetBytes(body, "previous_response_id")
++	if !prev.Exists() || prev.Type == gjson.Null || (prev.Type == gjson.String && strings.TrimSpace(prev.String()) == "") {
++		return nil
++	}
++	return errors.New("Mistral requires complete response history")
++}
++
++// mistralClientInputError marks request validation errors that must become
++// HTTP 400 invalid_request_error replies instead of upstream failures.
++type mistralClientInputError struct{ err error }
++
++func (e *mistralClientInputError) Error() string { return e.err.Error() }
++func (e *mistralClientInputError) Unwrap() error { return e.err }
++
++func mistralClientError(format string, args ...any) error {
++	return &mistralClientInputError{err: fmt.Errorf(format, args...)}
++}
++
++// mistralUpstreamError is the single classification of a Mistral upstream
++// error: HTTP status, provider code, wallet scope, Retry-After, and a
++// redacted client-safe message.
++type mistralUpstreamError struct {
++	HTTPStatus   int
++	ProviderCode int
++	Scope        string
++	RetryAfter   time.Duration
++	Message      string
++}
++
++// parseMistralError decodes a Mistral error body (error.code or code as string
++// or integer; error.message, message, or detail) and maps the code to a scope.
++func parseMistralError(status int, headers http.Header, body []byte, account *Account, extraSecrets ...string) mistralUpstreamError {
++	out := mistralUpstreamError{HTTPStatus: status, Message: "Mistral upstream rejected the request"}
++	var payload struct {
++		Error struct {
++			Code    json.RawMessage `json:"code"`
++			Message string          `json:"message"`
++		} `json:"error"`
++		Code    json.RawMessage `json:"code"`
++		Message string          `json:"message"`
++		Detail  json.RawMessage `json:"detail"`
++	}
++	if json.Unmarshal(body, &payload) == nil {
++		code := payload.Error.Code
++		if len(code) == 0 {
++			code = payload.Code
++		}
++		out.ProviderCode, _ = strconv.Atoi(strings.Trim(string(bytes.TrimSpace(code)), `"`))
++		var detail string
++		if json.Unmarshal(payload.Detail, &detail) != nil {
++			var items []struct {
++				Msg string `json:"msg"`
++			}
++			if json.Unmarshal(payload.Detail, &items) == nil && len(items) > 0 {
++				detail = items[0].Msg
++			}
++		}
++		if message := firstNonEmpty(strings.TrimSpace(payload.Error.Message), strings.TrimSpace(payload.Message), strings.TrimSpace(detail)); message != "" {
++			out.Message = redactMistralText(account, message, extraSecrets...)
++		}
++	}
++	now := time.Now()
++	if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil {
++		out.RetryAfter = min(resetAt.Sub(now), mistralMaxWalletCooldown)
++		if out.RetryAfter < 0 {
++			out.RetryAfter = 0
++		}
++	}
++	code := out.ProviderCode
++	switch {
++	case status == http.StatusPaymentRequired && code == 2304:
++		out.Scope = "vibe"
++	case status == http.StatusPaymentRequired && (code == 2303 || code == 2314):
++		out.Scope = "api"
++	case status == http.StatusPaymentRequired && (code == 2300 || code == 2308):
++		out.Scope = "overage"
++	case status == http.StatusPaymentRequired && (code == 2302 || code >= 2309 && code <= 2313),
++		status == http.StatusForbidden && code >= 2305 && code <= 2307:
++		out.Scope = "shared"
++	case status == http.StatusTooManyRequests && (code == 3505 || code == 3801):
++		out.Scope = "capacity"
++	}
++	return out
++}
++
++// mistralErrorResponse builds a local OpenAI-style JSON error response.
++func mistralErrorResponse(status int, headers http.Header, errType string, code int, message string) *http.Response {
++	body := map[string]any{"message": message}
++	if errType != "" {
++		body["type"] = errType
++	}
++	if code != 0 {
++		body["code"] = code
++	}
++	raw, _ := json.Marshal(map[string]any{"error": body})
++	header := make(http.Header)
++	if headers != nil {
++		header = headers.Clone()
++	}
++	for _, key := range []string{"Content-Length", "Content-Encoding", "Location"} {
++		header.Del(key)
++	}
++	header.Set("Content-Type", "application/json")
++	return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(raw))}
++}
++
++func mistralClientErrorResponse(account *Account, message string) *http.Response {
++	return mistralErrorResponse(http.StatusBadRequest, nil, "invalid_request_error", 0, redactMistralText(account, message))
++}
++
++var mistralBearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+`)
++
++// isSensitiveHeaderName reports whether a header may carry credentials.
++func isSensitiveHeaderName(name string) bool {
++	lower := strings.ToLower(strings.TrimSpace(name))
++	if lower == "cookie" || lower == "set-cookie" {
++		return true
++	}
++	for _, marker := range []string{"token", "secret", "key", "auth", "password"} {
++		if strings.Contains(lower, marker) {
++			return true
++		}
++	}
++	return false
++}
++
++func sensitiveHeaderValues(headers http.Header) []string {
++	var values []string
++	for name, items := range headers {
++		if isSensitiveHeaderName(name) {
++			values = append(values, items...)
++		}
++	}
++	return values
++}
++
++// redactMistralText is the single redaction entry point for Mistral text that
++// reaches clients, logs, or Ops. It removes account credentials, sensitive
++// header overrides, proxy userinfo, and extra secrets (longest first), then
++// applies the shared sanitizers and caps the result at 512 runes.
++func redactMistralText(account *Account, message string, extraSecrets ...string) string {
++	secrets := slices.Clone(extraSecrets)
++	if account != nil {
++		for _, key := range SensitiveCredentialKeys {
++			secrets = append(secrets, account.GetCredential(key))
++		}
++		for name, value := range account.GetHeaderOverrides() {
++			if isSensitiveHeaderName(name) {
++				secrets = append(secrets, value)
++			}
++		}
++		if proxy := account.Proxy; proxy != nil {
++			secrets = append(secrets, proxy.URL(), proxy.Password)
++			if len(proxy.Username) >= 4 {
++				secrets = append(secrets, proxy.Username)
++			}
++			if proxy.Username != "" && proxy.Password != "" {
++				secrets = append(secrets, proxy.Username+":"+proxy.Password, url.UserPassword(proxy.Username, proxy.Password).String())
++			}
++		}
++	}
++	slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
++	for _, secret := range secrets {
++		if secret != "" {
++			message = strings.ReplaceAll(message, secret, "***")
++		}
++	}
++	message = logredact.RedactText(SanitizeUpstreamErrorMessage(message), append(slices.Clone(SensitiveCredentialKeys), "authorization", "cookie", "proxy")...)
++	message = strings.Join(strings.Fields(mistralBearerPattern.ReplaceAllString(message, "Bearer ***")), " ")
++	if runes := []rune(message); len(runes) > 512 {
++		message = string(runes[:512])
++	}
++	return message
++}
++
++// ensureMistralRequestIDHeader copies the first Mistral request id header
++// into X-Request-Id and returns it.
++func ensureMistralRequestIDHeader(h http.Header) string {
++	for _, key := range []string{"X-Request-Id", "Request-Id", "X-Kong-Request-Id", "Mistral-Correlation-Id"} {
++		if id := strings.TrimSpace(h.Get(key)); id != "" {
++			if strings.TrimSpace(h.Get("X-Request-Id")) == "" {
++				h.Set("X-Request-Id", id)
++			}
++			return id
++		}
++	}
++	return ""
++}
++
++// handleMistralUpstreamError stores a scoped wallet cooldown, or an account
++// rate limit for plain 429 replies with Retry-After.
++func (s *RateLimitService) handleMistralUpstreamError(ctx context.Context, account *Account, classified mistralUpstreamError) bool {
++	if account == nil || account.IsPoolMode() || !account.ShouldHandleErrorCode(classified.HTTPStatus) {
++		return false
++	}
++	now := time.Now()
++	if classified.HTTPStatus == http.StatusTooManyRequests {
++		// Provider capacity pressure (3505/3801) is transient: store nothing.
++		if classified.Scope == "capacity" {
++			return true
++		}
++		if classified.RetryAfter <= 0 {
++			return false
++		}
++		resetAt := now.Add(classified.RetryAfter)
++		s.notifyAccountSchedulingBlocked(account, resetAt, "429")
++		if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
++			logger.L().Warn("mistral rate limit write failed", zap.Int64("account_id", account.ID), zap.Error(err))
++			return true
++		}
++		account.RateLimitedAt, account.RateLimitResetAt = &now, &resetAt
++		return true
++	}
++	scope := classified.Scope
++	if scope == "" {
++		if classified.HTTPStatus != http.StatusPaymentRequired {
++			return false
++		}
++		scope = "shared"
++	}
++	delay := classified.RetryAfter
++	if delay <= 0 && (scope == "vibe" || scope == "api") {
++		if resetAt := account.getExtraTime(mistralWalletKey(scope, "reset_at")); resetAt.After(now) {
++			delay = min(resetAt.Sub(now), mistralMaxWalletCooldown)
++		}
++	}
++	if delay <= 0 {
++		delay = mistralDefaultWalletCooldown
++	}
++	key, until := "mistral:"+scope, now.Add(delay)
++	s.notifyAccountSchedulingBlocked(account, until, key)
++	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, key, until, mistralUpstreamLimitReason); err != nil {
++		logger.L().Warn("mistral cooldown write failed", zap.Int64("account_id", account.ID), zap.Error(err))
++		return true
++	}
++	setAccountModelRateLimitSnapshot(account, key, until, mistralUpstreamLimitReason, now)
++	return true
++}
+diff --git a/backend/internal/service/ollama_cloud_scheduling_test.go b/backend/internal/service/ollama_cloud_scheduling_test.go
+index bb15c70..88759af 100644
+--- a/backend/internal/service/ollama_cloud_scheduling_test.go
++++ b/backend/internal/service/ollama_cloud_scheduling_test.go
+@@ -47,7 +47,7 @@ func TestOllamaCloudPlatform_SchedulerSnapshotPlatforms(t *testing.T) {
+ 	// 桶数必须与平台数组长度一致：每平台 single+forced，anthropic/gemini 各多一个 mixed。
+ 	const groupID int64 = 7701
+ 	require.Equal(t, len(platforms)*2+2, schedulerCanonicalBucketCount())
+-	require.Equal(t, 30, schedulerCanonicalBucketCount()) // 14 个具体平台
++	require.Equal(t, 32, schedulerCanonicalBucketCount()) // 15 个具体平台
+ 
+ 	buckets := schedulerCanonicalBuckets(groupID)
+ 	require.Len(t, buckets, schedulerCanonicalBucketCount())
+diff --git a/backend/internal/service/platform_list_test.go b/backend/internal/service/platform_list_test.go
+index d20929b..9d29a93 100644
+--- a/backend/internal/service/platform_list_test.go
++++ b/backend/internal/service/platform_list_test.go
+@@ -19,6 +19,7 @@ var (
+ 		PlatformCommandCode,
+ 		PlatformCline,
+ 		PlatformOllamaCloud,
++		PlatformMistral,
+ 	}
+ 	legacySchedulerSnapshotPlatforms = []string{
+ 		PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok,
+@@ -26,9 +27,10 @@ var (
+ 		PlatformCommandCode,
+ 		PlatformCline,
+ 		PlatformOllamaCloud,
++		PlatformMistral,
+ 	}
+ 	legacyCompositeMatchingPlatforms = legacySchedulerSnapshotPlatforms
+-	legacyMultiProtocolProviders     = []string{PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformCline, PlatformOllamaCloud}
++	legacyMultiProtocolProviders     = []string{PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformCline, PlatformOllamaCloud, PlatformMistral}
+ 	platformProbeValues              = append(append([]string{}, legacyAllPlatforms...), PlatformComposite, "", "moonshot", "Kimi", "openai ", "glm", "bogus")
+ 	platformProbeAccountTypes        = []string{AccountTypeAPIKey, AccountTypeOAuth, AccountTypeSetupToken, AccountTypeUpstream, ""}
+ )
+@@ -42,12 +44,12 @@ func legacyIsCNProvider(platform string) bool {
+ }
+ 
+ func legacyIsOpenAICompatible(platform string) bool {
+-	return platform == PlatformOpenAI || platform == PlatformGrok || legacyIsCNProvider(platform) || platform == PlatformOpenCodeGo || platform == PlatformCommandCode || platform == PlatformCline || platform == PlatformOllamaCloud
++	return platform == PlatformOpenAI || platform == PlatformGrok || legacyIsCNProvider(platform) || platform == PlatformOpenCodeGo || platform == PlatformCommandCode || platform == PlatformCline || platform == PlatformOllamaCloud || platform == PlatformMistral
+ }
+ 
+ func legacyNormalizeOpenAICompatiblePlatform(platform string) string {
+ 	switch platform {
+-	case PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformCline, PlatformOllamaCloud:
++	case PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformCline, PlatformOllamaCloud, PlatformMistral:
+ 		return platform
+ 	}
+ 	return PlatformOpenAI
+@@ -60,7 +62,7 @@ func legacyIsUpstreamBillingProbeIdentity(platform, accountType string) bool {
+ 	switch platform {
+ 	case PlatformOpenAI, PlatformAnthropic, PlatformGemini, PlatformAntigravity, PlatformGrok,
+ 		PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo,
+-		PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud:
++		PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud, PlatformMistral:
+ 		return true
+ 	}
+ 	return false
+@@ -68,7 +70,7 @@ func legacyIsUpstreamBillingProbeIdentity(platform, accountType string) bool {
+ 
+ func legacyIsHeaderOverrideEligible(platform, accountType string) bool {
+ 	switch platform {
+-	case PlatformAnthropic, PlatformOpenAI, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformCline, PlatformOllamaCloud:
++	case PlatformAnthropic, PlatformOpenAI, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformCline, PlatformOllamaCloud, PlatformMistral:
+ 		return accountType == AccountTypeAPIKey
+ 	case PlatformGrok:
+ 		return accountType == AccountTypeAPIKey || accountType == AccountTypeOAuth
+@@ -132,8 +134,8 @@ func TestProviderProfileAccountPredicatesMatchLegacy(t *testing.T) {
+ 		account := &Account{Platform: platform, Type: AccountTypeAPIKey}
+ 		// Cline 只有 Chat Completions 一个端点，按入站协议分流（其余入站转换）；Ollama Cloud
+ 		// 合并前的手写判断与国产厂商并列（三协议原生端点，按入站协议分流）。
+-		require.Equal(t, legacyIsCNProvider(platform) || platform == PlatformCline || platform == PlatformOllamaCloud, account.RoutesProtocolByInbound(), platform)
+-		require.Equal(t, legacyIsCNProvider(platform) || platform == PlatformOpenCodeGo || platform == PlatformCommandCode || platform == PlatformCline || platform == PlatformOllamaCloud, account.IsMultiProtocolAPIKey(), platform)
++		require.Equal(t, legacyIsCNProvider(platform) || platform == PlatformCline || platform == PlatformOllamaCloud || platform == PlatformMistral, account.RoutesProtocolByInbound(), platform)
++		require.Equal(t, legacyIsCNProvider(platform) || platform == PlatformOpenCodeGo || platform == PlatformCommandCode || platform == PlatformCline || platform == PlatformOllamaCloud || platform == PlatformMistral, account.IsMultiProtocolAPIKey(), platform)
+ 	}
+ 	var nilAccount *Account
+ 	require.False(t, nilAccount.RoutesProtocolByInbound())
+diff --git a/backend/internal/service/provider_profile.go b/backend/internal/service/provider_profile.go
+index 293c911..32071b2 100644
+--- a/backend/internal/service/provider_profile.go
++++ b/backend/internal/service/provider_profile.go
+@@ -91,6 +91,17 @@ func (p *ProviderProfile) SupportsProtocol(mode, protocol string) bool {
+ // 上游协议分流方式、Responses 路径约定与 IsMultiProtocolAPIKeyProvider 归属。
+ // 默认端点需与前端 credentialsBuilder.ts 的预设保持一致。
+ var providerProfiles = map[string]*ProviderProfile{
++	PlatformMistral: {
++		Platform:         PlatformMistral,
++		DefaultMode:      mistralModeVibeHTTP,
++		Routing:          ProviderRoutingByInbound,
++		DefaultTestModel: "mistral-small-latest",
++		Modes: map[string]ProviderEndpoints{
++			"vibe_http":     {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
++			"vibe_acp":      {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
++			AccountModePayG: {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
++		},
++	},
+ 	PlatformKimi: {
+ 		Platform:    PlatformKimi,
+ 		DefaultMode: AccountModePayG,
+diff --git a/backend/internal/service/upstream_billing_probe.go b/backend/internal/service/upstream_billing_probe.go
+index 46a898f..b438dc6 100644
+--- a/backend/internal/service/upstream_billing_probe.go
++++ b/backend/internal/service/upstream_billing_probe.go
+@@ -1135,6 +1135,7 @@ func isUpstreamBillingProbeAccount(account *Account) bool {
+ // serve the same role: official APIs that can never host /v1/sub2api/billing,
+ // so their accounts short-circuit to "unsupported" without a request.
+ var upstreamBillingProbeOfficialAPIDomains = []string{
++	"mistral.ai",
+ 	"anthropic.com",
+ 	"googleapis.com",
+ 	"x.ai",
+diff --git a/backend/internal/service/upstream_models.go b/backend/internal/service/upstream_models.go
+index b0298a7..05a7099 100644
+--- a/backend/internal/service/upstream_models.go
++++ b/backend/internal/service/upstream_models.go
+@@ -749,6 +749,8 @@ func matchModelsDevProviderByKnownHost(registry map[string]modelsDevProvider, ac
+ 		// base 走上方 API-URL 匹配即可命中；本 case 兜底 registry 形态漂移
+ 		// （api 字段缺失/变更）或非常规路径形式，避免官方 host 静默丢元数据。
+ 		providerID = "ollama-cloud"
++	case "api.mistral.ai":
++		providerID = "mistral"
+ 	default:
+ 		return modelsDevProvider{}, false
+ 	}

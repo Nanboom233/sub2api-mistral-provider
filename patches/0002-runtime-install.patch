@@ -1,0 +1,1017 @@
+diff --git a/backend/internal/service/mistral_acp_install.go b/backend/internal/service/mistral_acp_install.go
+new file mode 100644
+index 0000000..5998931
+--- /dev/null
++++ b/backend/internal/service/mistral_acp_install.go
+@@ -0,0 +1,792 @@
++package service
++
++import (
++	"archive/tar"
++	"archive/zip"
++	"compress/gzip"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"os/exec"
++	"path"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++	"unicode/utf16"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
++	"github.com/klauspost/compress/zstd"
++	"go.uber.org/zap"
++)
++
++// mistralVibeVersion is the pinned mistral-vibe release shared by the managed
++// vibe-acp installer and the Vibe HTTP wire emulation.
++const mistralVibeVersion = "3.2.0"
++
++const acpGLIBCMaxExpanded int64 = 64 << 20
++
++type acpArchSpec struct {
++	goArch, releaseArch, loaderName, multiarch, ubuntuPoolURL string
++}
++
++var acpArchSpecs = map[string]acpArchSpec{
++	"amd64": {"amd64", "x86_64", "ld-linux-x86-64.so.2", "x86_64-linux-gnu", "https://archive.ubuntu.com/ubuntu/pool/main/"},
++	"arm64": {"arm64", "aarch64", "ld-linux-aarch64.so.1", "aarch64-linux-gnu", "https://ports.ubuntu.com/ubuntu-ports/pool/main/"},
++}
++
++var acpInstallMu sync.Mutex
++
++// acpChild is the platform-neutral handle returned by startACPChild.
++type acpChild struct {
++	Stdin  io.WriteCloser
++	Stdout io.ReadCloser
++	Stderr io.ReadCloser
++	Wait   func() error
++	Kill   func() error
++}
++
++// acpCommand is the verified vibe-acp entry point, optionally behind a
++// private glibc loader on musl hosts.
++type acpCommand struct {
++	executable, loader, libraryDir, internalDir string
++}
++
++func (c acpCommand) resolvedInternalDir() string {
++	if c.internalDir != "" {
++		return c.internalDir
++	}
++	resolved := c.executable
++	if target, err := filepath.EvalSymlinks(c.executable); err == nil {
++		resolved = target
++	}
++	return filepath.Join(filepath.Dir(resolved), "_internal")
++}
++
++func (c acpCommand) start(dir string, env []string, extraArgs ...string) (*acpChild, error) {
++	executable, args := c.executable, extraArgs
++	if c.loader != "" {
++		executable = c.loader
++		args = append([]string{"--library-path", c.libraryDir + ":" + c.resolvedInternalDir(), c.executable}, extraArgs...)
++	}
++	return startACPChild(executable, args, env, dir)
++}
++
++func logACPRuntime(level, msg, source string, err error) {
++	fields := []zap.Field{zap.String("version", mistralVibeVersion), zap.String("os", runtime.GOOS), zap.String("arch", runtime.GOARCH), zap.String("source", source)}
++	if err != nil {
++		reason := "setup failed"
++		switch {
++		case errors.Is(err, context.Canceled):
++			reason = "setup canceled"
++		case errors.Is(err, context.DeadlineExceeded):
++			reason = "setup timed out"
++		case errors.Is(err, os.ErrPermission):
++			reason = "permission denied"
++		case errors.Is(err, os.ErrNotExist):
++			reason = "file missing"
++		}
++		fields = append(fields, zap.String("error", reason))
++	}
++	switch level {
++	case "info":
++		logger.L().Info(msg, fields...)
++	case "warn":
++		logger.L().Warn(msg, fields...)
++	default:
++		logger.L().Debug(msg, fields...)
++	}
++}
++
++func ensureACPRuntime(ctx context.Context, root string) (acpCommand, error) {
++	acpInstallMu.Lock()
++	defer acpInstallMu.Unlock()
++	name, extension := "vibe-acp", ".tar.gz"
++	if runtime.GOOS == "windows" {
++		name, extension = name+".exe", ".zip"
++	}
++	directory := "v" + mistralVibeVersion
++	root, err := filepath.Abs(root)
++	if err != nil {
++		return acpCommand{}, err
++	}
++	spec, ok := acpArchSpecs[runtime.GOARCH]
++	if !ok || (runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows") || (runtime.GOOS == "windows" && runtime.GOARCH != "amd64") {
++		return acpCommand{}, errors.New("unsupported vibe-acp platform")
++	}
++	if err := os.MkdirAll(root, 0700); err != nil {
++		return acpCommand{}, err
++	}
++	executable := filepath.Join(root, directory, name)
++	installed := false
++	switch _, statErr := os.Stat(executable); {
++	case statErr == nil:
++		logACPRuntime("debug", "Mistral ACP runtime cache hit", "managed", nil)
++	case errors.Is(statErr, os.ErrNotExist):
++		asset := "vibe-acp-" + runtime.GOOS + "-" + spec.releaseArch + "-" + mistralVibeVersion + extension
++		logACPRuntime("info", "Mistral ACP runtime install started", "github", nil)
++		if installErr := installACPRuntime(ctx, root, asset, directory, name); installErr != nil {
++			logACPRuntime("warn", "Mistral ACP runtime install failed", "github", installErr)
++			return resolvePATHACPRuntime(ctx, name, spec, installErr)
++		}
++		installed = true
++	default:
++		return acpCommand{}, statErr
++	}
++	command, err := activateACPRuntime(ctx, root, acpCommand{executable: executable}, spec, true)
++	if err != nil {
++		logACPRuntime("warn", "Mistral ACP runtime activation failed", "managed", err)
++		if !installed {
++			return command, err
++		}
++		_ = os.RemoveAll(filepath.Join(root, directory))
++		return resolvePATHACPRuntime(ctx, name, spec, err)
++	}
++	if installed {
++		logACPRuntime("info", "Mistral ACP runtime install completed", "github", nil)
++		if siblings, err := os.ReadDir(root); err == nil {
++			for _, sibling := range siblings {
++				if sibling.IsDir() && strings.HasPrefix(sibling.Name(), "v") && sibling.Name() != directory {
++					_ = os.RemoveAll(filepath.Join(root, sibling.Name()))
++				}
++			}
++		}
++	}
++	return command, nil
++}
++
++// resolvePATHACPRuntime returns fallbackErr when PATH does not contain vibe-acp.
++func resolvePATHACPRuntime(ctx context.Context, name string, spec acpArchSpec, fallbackErr error) (acpCommand, error) {
++	local, err := exec.LookPath(name)
++	if err != nil {
++		return acpCommand{}, fallbackErr
++	}
++	logACPRuntime("warn", "Mistral ACP runtime PATH fallback", "PATH", nil)
++	adopted, err := filepath.Abs(local)
++	if err == nil {
++		var command acpCommand
++		if command, err = activateACPRuntime(ctx, "", acpCommand{executable: adopted}, spec, false); err == nil {
++			return command, nil
++		}
++	}
++	logACPRuntime("warn", "Mistral ACP runtime PATH activation failed", "PATH", err)
++	return acpCommand{}, err
++}
++
++// activateACPRuntime runs --version and, only for managed Linux binaries that
++// fail on missing glibc, attaches a private glibc loader and retries once.
++func activateACPRuntime(ctx context.Context, root string, command acpCommand, spec acpArchSpec, managed bool) (acpCommand, error) {
++	if _, err := os.Stat(command.executable); err != nil {
++		return command, err
++	}
++	smokeErr := smokeACPRuntime(ctx, command)
++	if smokeErr == nil {
++		return command, nil
++	}
++	if runtime.GOOS != "linux" || !managed || !acpNeedsPrivateGLIBC(smokeErr, command.executable) {
++		return command, fmt.Errorf("vibe-acp smoke test: %w", smokeErr)
++	}
++	internalDir := command.resolvedInternalDir()
++	libraryDir, err := ensureACPGLIBC(ctx, root, spec)
++	if err != nil {
++		return command, errors.Join(fmt.Errorf("vibe-acp smoke test: %w", smokeErr), err)
++	}
++	command.loader, command.libraryDir, command.internalDir = filepath.Join(libraryDir, spec.loaderName), libraryDir, internalDir
++	if err := prepareACPPrivateGLIBC(command); err != nil {
++		return command, errors.Join(fmt.Errorf("vibe-acp smoke test: %w", smokeErr), err)
++	}
++	if retryErr := smokeACPRuntime(ctx, command); retryErr != nil {
++		return command, fmt.Errorf("vibe-acp smoke test: %w", retryErr)
++	}
++	return command, nil
++}
++
++// acpNeedsPrivateGLIBC accepts only explicit shared-library errors or ENOENT
++// from a missing ELF interpreter. Permission errors never trigger downloads.
++func acpNeedsPrivateGLIBC(err error, executable string) bool {
++	if err == nil || errors.Is(err, os.ErrPermission) {
++		return false
++	}
++	message := strings.ToLower(err.Error())
++	for _, diagnostic := range []string{"error while loading shared libraries", "glibc_", "libc.so.6", "ld-linux", "libgcc_s.so.1", "libz.so.1"} {
++		if strings.Contains(message, diagnostic) {
++			return true
++		}
++	}
++	if !errors.Is(err, os.ErrNotExist) {
++		return false
++	}
++	// On musl, executing a glibc ELF binary returns ENOENT although the file exists.
++	info, statErr := os.Stat(executable)
++	return statErr == nil && !info.IsDir()
++}
++
++func rejectInsecureACPRedirect(req *http.Request, via []*http.Request) error {
++	if len(via) >= 10 {
++		return errors.New("stopped after 10 redirects")
++	}
++	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
++		return errors.New("refusing insecure redirect from HTTPS")
++	}
++	return nil
++}
++
++func downloadACPToTemp(ctx context.Context, targetURL, directory, pattern, label string, limit int64) (*os.File, int64, error) {
++	file, err := os.CreateTemp(directory, pattern)
++	if err != nil {
++		return nil, 0, err
++	}
++	fail := func(cause error) (*os.File, int64, error) {
++		file.Close()
++		os.Remove(file.Name())
++		return nil, 0, cause
++	}
++	request, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
++	if err != nil {
++		return fail(err)
++	}
++	client := &http.Client{Timeout: 10 * time.Minute, CheckRedirect: rejectInsecureACPRedirect}
++	response, err := client.Do(request)
++	if err != nil {
++		return fail(fmt.Errorf("download %s: %w", label, err))
++	}
++	defer response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		return fail(fmt.Errorf("%s download returned HTTP %d", label, response.StatusCode))
++	}
++	n, err := io.Copy(file, io.LimitReader(response.Body, limit+1))
++	if err != nil {
++		return fail(fmt.Errorf("download %s: %w", label, err))
++	}
++	if n > limit {
++		return fail(fmt.Errorf("%s archive exceeds %d MiB", label, limit>>20))
++	}
++	if _, err := file.Seek(0, io.SeekStart); err != nil {
++		return fail(err)
++	}
++	return file, n, nil
++}
++
++func promoteACPStage(stage, targetDir, sentinel string) error {
++	info, err := os.Lstat(targetDir)
++	switch {
++	case err == nil && !info.IsDir():
++		if err := os.Remove(targetDir); err != nil {
++			return err
++		}
++	case err == nil:
++		if _, sentinelErr := os.Stat(filepath.Join(targetDir, sentinel)); errors.Is(sentinelErr, os.ErrNotExist) {
++			if err := os.RemoveAll(targetDir); err != nil {
++				return err
++			}
++		}
++	case !errors.Is(err, os.ErrNotExist):
++		return err
++	}
++	return os.Rename(stage, targetDir)
++}
++
++func installACPRuntime(ctx context.Context, root, asset, directory, executableName string) error {
++	stage, err := os.MkdirTemp(root, ".tmp-")
++	if err != nil {
++		return err
++	}
++	defer os.RemoveAll(stage)
++	archive, n, err := downloadACPToTemp(ctx, "https://github.com/mistralai/mistral-vibe/releases/download/"+directory+"/"+asset, stage, ".archive-", "vibe-acp", 256<<20)
++	if err != nil {
++		return err
++	}
++	extractErr := extractACPRuntime(archive, n, stage, runtime.GOOS == "windows")
++	if err := errors.Join(archive.Close(), os.Remove(archive.Name())); extractErr == nil && err != nil {
++		extractErr = err
++	}
++	if extractErr != nil {
++		return fmt.Errorf("extract vibe-acp: %w", extractErr)
++	}
++	// Vibe's built-in plugin bundle is not used by the ACP worker.
++	_ = os.RemoveAll(filepath.Join(stage, "_internal", "vibe", "plugins", "builtins", "vibe"))
++	return promoteACPStage(stage, filepath.Join(root, directory), executableName)
++}
++
++func ensureACPGLIBC(ctx context.Context, root string, spec acpArchSpec) (string, error) {
++	directory := filepath.Join(root, "glibc-"+spec.goArch)
++	if _, err := os.Stat(filepath.Join(directory, spec.loaderName)); err == nil {
++		return directory, nil
++	}
++	stage, err := os.MkdirTemp(root, ".glibc-")
++	if err != nil {
++		return "", err
++	}
++	defer os.RemoveAll(stage)
++	stageRoot, err := os.OpenRoot(stage)
++	if err != nil {
++		return "", err
++	}
++	var expanded int64
++	for _, pkg := range []string{"g/glibc/libc6_2.39-0ubuntu8_", "z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2_", "g/gcc-14/libgcc-s1_14-20240412-0ubuntu1_"} {
++		debFile, _, err := downloadACPToTemp(ctx, spec.ubuntuPoolURL+pkg+spec.goArch+".deb", stage, ".deb-", "glibc runtime", 16<<20)
++		if err == nil {
++			err = extractACPGLIBC(debFile, stageRoot, spec, &expanded)
++			_ = debFile.Close()
++			_ = os.Remove(debFile.Name())
++			if err != nil {
++				err = fmt.Errorf("extract glibc runtime: %w", err)
++			}
++		}
++		if err != nil {
++			_ = stageRoot.Close()
++			return "", err
++		}
++	}
++	if err := stageRoot.Close(); err != nil {
++		return "", err
++	}
++	if err := promoteACPStage(stage, directory, spec.loaderName); err != nil {
++		return "", err
++	}
++	return directory, nil
++}
++
++func extractACPGLIBC(source io.Reader, root *os.Root, spec acpArchSpec, expanded *int64) error {
++	var magic [8]byte
++	if _, err := io.ReadFull(source, magic[:]); err != nil || string(magic[:]) != "!<arch>\n" {
++		return errors.New("invalid Debian archive")
++	}
++	prefixes := []string{"usr/lib/" + spec.multiarch + "/", "lib/" + spec.multiarch + "/"}
++	for {
++		var header [60]byte
++		if _, err := io.ReadFull(source, header[:]); err != nil {
++			return fmt.Errorf("read Debian data member: %w", err)
++		}
++		size, err := strconv.ParseInt(strings.TrimSpace(string(header[48:58])), 10, 64)
++		if err != nil || size < 0 || string(header[58:]) != "`\n" {
++			return errors.New("invalid Debian archive member")
++		}
++		member := io.LimitReader(source, size)
++		var contents io.Reader
++		switch strings.TrimSuffix(strings.TrimSpace(string(header[:16])), "/") {
++		case "data.tar.zst":
++			decoder, err := zstd.NewReader(member, zstd.WithDecoderMaxMemory(64<<20))
++			if err != nil {
++				return err
++			}
++			defer decoder.Close()
++			contents = decoder
++		case "data.tar.gz":
++			decoder, err := gzip.NewReader(member)
++			if err != nil {
++				return err
++			}
++			defer decoder.Close()
++			contents = decoder
++		default:
++			if _, err := io.Copy(io.Discard, io.LimitReader(source, size+size%2)); err != nil {
++				return err
++			}
++			continue
++		}
++		libraries := tar.NewReader(contents)
++		for {
++			header, err := libraries.Next()
++			if errors.Is(err, io.EOF) {
++				return nil
++			}
++			if err != nil {
++				return err
++			}
++			name := strings.TrimPrefix(header.Name, "./")
++			relative := ""
++			for _, prefix := range prefixes {
++				if strings.HasPrefix(name, prefix) {
++					relative = strings.TrimPrefix(name, prefix)
++				}
++			}
++			if relative == "" || strings.Contains(relative, "/") || !strings.Contains(relative, ".so") || !filepath.IsLocal(relative) {
++				continue
++			}
++			switch header.Typeflag {
++			case tar.TypeReg:
++				mode := os.FileMode(0644)
++				if strings.HasPrefix(relative, "ld-linux-") {
++					mode = 0755
++				}
++				file, err := root.OpenFile(relative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
++				if err != nil {
++					return err
++				}
++				n, copyErr := io.Copy(file, io.LimitReader(libraries, acpGLIBCMaxExpanded-*expanded+1))
++				*expanded += n
++				closeErr := file.Close()
++				if *expanded > acpGLIBCMaxExpanded {
++					return errors.New("glibc libraries exceed 64 MiB")
++				}
++				if err := errors.Join(copyErr, closeErr); err != nil {
++					return err
++				}
++			case tar.TypeSymlink:
++				target := path.Clean(path.Join(path.Dir(name), header.Linkname))
++				if path.IsAbs(header.Linkname) {
++					target = strings.TrimPrefix(path.Clean(header.Linkname), "/")
++				}
++				if (!strings.HasPrefix(target, prefixes[0]) && !strings.HasPrefix(target, prefixes[1])) || !strings.Contains(path.Base(target), ".so") {
++					return errors.New("glibc symlink escapes library directory")
++				}
++				if err := root.Symlink(path.Base(target), relative); err != nil {
++					return err
++				}
++			}
++		}
++	}
++}
++
++func acpShellQuote(value string) string {
++	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
++}
++
++// prepareACPPrivateGLIBC links the private libraries into the bundle and
++// wraps vibe-rs so that its nested launches also use the private loader.
++func prepareACPPrivateGLIBC(command acpCommand) error {
++	internal := command.resolvedInternalDir()
++	entries, err := os.ReadDir(command.libraryDir)
++	if err != nil {
++		return err
++	}
++	for _, entry := range entries {
++		if !strings.Contains(entry.Name(), ".so") {
++			continue
++		}
++		// Relative links stay valid after stage promotion.
++		rel, err := filepath.Rel(internal, filepath.Join(command.libraryDir, entry.Name()))
++		if err != nil {
++			return err
++		}
++		dest := filepath.Join(internal, entry.Name())
++		info, lstatErr := os.Lstat(dest)
++		switch {
++		case lstatErr == nil:
++			if info.Mode()&os.ModeSymlink == 0 {
++				continue
++			}
++			if _, statErr := os.Stat(dest); statErr == nil {
++				continue
++			}
++			_ = os.Remove(dest)
++		case !errors.Is(lstatErr, os.ErrNotExist):
++			return lstatErr
++		}
++		if err := os.Symlink(rel, dest); err != nil {
++			return err
++		}
++	}
++	program := filepath.Join(internal, "vibe", "_bin", "vibe-rs")
++	real := program + ".real"
++	if _, err := os.Stat(real); errors.Is(err, os.ErrNotExist) {
++		file, err := os.Open(program)
++		if err != nil {
++			return err
++		}
++		var magic [4]byte
++		_, readErr := io.ReadFull(file, magic[:])
++		file.Close()
++		if readErr != nil || string(magic[:]) != "\x7fELF" {
++			return errors.New("vibe-rs is not an ELF executable")
++		}
++		if err := os.Rename(program, real); err != nil {
++			return err
++		}
++	} else if err != nil {
++		return err
++	}
++	var rels [3]string
++	for i, target := range []string{command.loader, command.libraryDir, real} {
++		if rels[i], err = filepath.Rel(internal, target); err != nil {
++			return err
++		}
++	}
++	// The wrapper lives in <internal>/vibe/_bin, so DIR climbs two levels.
++	wrapper := "#!/bin/sh\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")/../..\" && pwd)\n" +
++		"exec \"$DIR/\"" + acpShellQuote(rels[0]) +
++		" --library-path \"$DIR/\"" + acpShellQuote(rels[1]) + ":\"$DIR\"" +
++		" \"$DIR/\"" + acpShellQuote(rels[2]) + " \"$@\"\n"
++	if existing, err := os.ReadFile(program); err == nil && string(existing) == wrapper {
++		if info, statErr := os.Stat(program); statErr == nil && info.Mode().Perm()&0111 != 0 {
++			return nil
++		}
++	}
++	tmp, err := os.CreateTemp(filepath.Dir(program), ".vibe-rs-*")
++	if err != nil {
++		return err
++	}
++	_, writeErr := tmp.WriteString(wrapper)
++	if err := errors.Join(writeErr, tmp.Close(), os.Chmod(tmp.Name(), 0755)); err != nil {
++		os.Remove(tmp.Name())
++		return err
++	}
++	if err := os.Rename(tmp.Name(), program); err != nil {
++		os.Remove(tmp.Name())
++		return err
++	}
++	return nil
++}
++
++func extractACPRuntime(archive *os.File, size int64, directory string, zipped bool) error {
++	root, err := os.OpenRoot(directory)
++	if err != nil {
++		return err
++	}
++	defer root.Close()
++	var entries int
++	var expanded int64
++	write := func(name string, mode os.FileMode, link string, r io.Reader) error {
++		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
++		if name == "." && mode.IsDir() {
++			return nil
++		}
++		entries++
++		if entries > 50000 || !filepath.IsLocal(name) {
++			return errors.New("invalid vibe-acp archive path or entry count")
++		}
++		if err := root.MkdirAll(filepath.Dir(name), 0700); err != nil {
++			return err
++		}
++		switch {
++		case mode.IsDir():
++			return root.MkdirAll(name, 0700)
++		case mode&os.ModeSymlink != 0:
++			if filepath.IsAbs(link) || !filepath.IsLocal(filepath.Join(filepath.Dir(name), link)) {
++				return errors.New("vibe-acp archive symlink escapes bundle")
++			}
++			return root.Symlink(link, name)
++		case !mode.IsRegular():
++			return errors.New("unsupported vibe-acp archive entry")
++		}
++		file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode.Perm()&0777)
++		if err != nil {
++			return err
++		}
++		n, copyErr := io.Copy(file, io.LimitReader(r, (600<<20)-expanded+1))
++		expanded += n
++		closeErr := file.Close()
++		if expanded > 600<<20 {
++			return errors.New("vibe-acp archive exceeds 600 MiB expanded")
++		}
++		return errors.Join(copyErr, closeErr)
++	}
++	if zipped {
++		reader, err := zip.NewReader(archive, size)
++		if err != nil {
++			return err
++		}
++		for _, file := range reader.File {
++			body, err := file.Open()
++			if err != nil {
++				return err
++			}
++			link := ""
++			if file.Mode()&os.ModeSymlink != 0 {
++				data, err := io.ReadAll(io.LimitReader(body, 4097))
++				if err != nil || len(data) > 4096 {
++					body.Close()
++					return errors.New("invalid vibe-acp archive symlink")
++				}
++				link = string(data)
++			}
++			err = write(file.Name, file.Mode(), link, body)
++			body.Close()
++			if err != nil {
++				return err
++			}
++		}
++		return nil
++	}
++	compressed, err := gzip.NewReader(archive)
++	if err != nil {
++		return err
++	}
++	defer compressed.Close()
++	reader := tar.NewReader(compressed)
++	for {
++		header, err := reader.Next()
++		if errors.Is(err, io.EOF) {
++			return nil
++		}
++		if err != nil {
++			return err
++		}
++		switch header.Typeflag {
++		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink:
++		default:
++			return errors.New("unsupported vibe-acp tar entry")
++		}
++		if err := write(header.Name, header.FileInfo().Mode(), header.Linkname, reader); err != nil {
++			return err
++		}
++	}
++}
++
++var acpVersionToken = regexp.MustCompile(`^(?:[A-Za-z0-9._-]+/)?[vV]?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$`)
++
++func extractACPVersions(stdout string) []string {
++	var versions []string
++	for _, field := range strings.Fields(stdout) {
++		if m := acpVersionToken.FindStringSubmatch(strings.Trim(field, "()[]{},;:\"'")); len(m) == 2 {
++			versions = append(versions, m[1])
++		}
++	}
++	return versions
++}
++
++// acpBoundedBuf keeps up to limit bytes of a child output stream, retaining
++// either the leading bytes (tail=false) or trailing bytes (tail=true).
++type acpBoundedBuf struct {
++	mu    sync.Mutex
++	data  []byte
++	limit int
++	tail  bool
++}
++
++func (b *acpBoundedBuf) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.tail {
++		b.data = append(b.data, p...)
++		if len(b.data) > b.limit {
++			b.data = append(b.data[:0], b.data[len(b.data)-b.limit:]...)
++		}
++	} else if remaining := b.limit - len(b.data); remaining > 0 {
++		b.data = append(b.data, p[:min(len(p), remaining)]...)
++	}
++	return len(p), nil
++}
++
++func (b *acpBoundedBuf) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return strings.TrimSpace(string(b.data))
++}
++
++func smokeACPRuntime(ctx context.Context, command acpCommand) error {
++	smokeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
++	defer cancel()
++	child, err := command.start(os.TempDir(), os.Environ(), "--version")
++	if err != nil {
++		return err
++	}
++	_ = child.Stdin.Close()
++	defer child.Stdout.Close()
++	defer child.Stderr.Close()
++	stop := context.AfterFunc(smokeCtx, func() { _ = child.Kill() })
++	defer stop()
++	stdout, stderr := acpBoundedBuf{limit: 64 << 10}, acpBoundedBuf{limit: 64 << 10}
++	var copies sync.WaitGroup
++	copies.Add(2)
++	go func() { defer copies.Done(); _, _ = io.Copy(&stdout, child.Stdout) }()
++	go func() { defer copies.Done(); _, _ = io.Copy(&stderr, child.Stderr) }()
++	runErr := child.Wait()
++	copied := make(chan struct{})
++	go func() { copies.Wait(); close(copied) }()
++	// Grandchildren may keep the pipes open; bound the drain after exit.
++	drainTimedOut := false
++	select {
++	case <-copied:
++	case <-smokeCtx.Done():
++	case <-time.After(200 * time.Millisecond):
++		drainTimedOut = true
++	}
++	_ = child.Stdout.Close()
++	_ = child.Stderr.Close()
++	<-copied
++	if smokeCtx.Err() != nil {
++		return smokeCtx.Err()
++	}
++	out, errText := stdout.String(), stderr.String()
++	if runErr != nil {
++		if combined := strings.TrimSpace(errText + "\n" + out); combined != "" {
++			return fmt.Errorf("%w: %s", runErr, combined)
++		}
++		return runErr
++	}
++	if drainTimedOut {
++		return exec.ErrWaitDelay
++	}
++	if versions := extractACPVersions(out); len(versions) != 1 || versions[0] != mistralVibeVersion {
++		return fmt.Errorf("vibe-acp version mismatch: expected %s, got stdout=%q stderr=%q", mistralVibeVersion, out, errText)
++	}
++	return nil
++}
++
++// openACPPipes creates the three child pipes and rolls back earlier handles
++// when a later one fails. parent holds stdin-write and stdout/stderr-read;
++// child holds the opposite ends.
++func openACPPipes() (parent, child [3]*os.File, err error) {
++	for i := range 3 {
++		r, w, pipeErr := os.Pipe()
++		if pipeErr != nil {
++			for j := range i {
++				parent[j].Close()
++				child[j].Close()
++			}
++			return parent, child, pipeErr
++		}
++		if i == 0 {
++			parent[i], child[i] = w, r
++		} else {
++			parent[i], child[i] = r, w
++		}
++	}
++	return parent, child, nil
++}
++
++func closeACPPipes(files ...[3]*os.File) {
++	for _, set := range files {
++		for _, file := range set {
++			file.Close()
++		}
++	}
++}
++
++// buildWindowsEnvBlock builds a sorted, case-insensitively deduplicated
++// UTF-16 Windows environment block. It is not build-tagged so that tests can
++// cover it on every host OS.
++func buildWindowsEnvBlock(entries []string) ([]uint16, error) {
++	if len(entries) == 0 {
++		entries = os.Environ()
++	}
++	dedup := make(map[string]string, len(entries))
++	for _, entry := range entries {
++		if strings.IndexByte(entry, 0) >= 0 {
++			return nil, fmt.Errorf("invalid NUL byte in environment entry")
++		}
++		eq := strings.IndexByte(entry, '=')
++		if eq == 0 && len(entry) > 1 {
++			if next := strings.IndexByte(entry[1:], '='); next > 0 {
++				eq = next + 1
++			}
++		}
++		if eq > 0 {
++			dedup[strings.ToUpper(entry[:eq])] = entry
++		}
++	}
++	keys := make([]string, 0, len(dedup))
++	for key := range dedup {
++		keys = append(keys, key)
++	}
++	slices.Sort(keys)
++	var builder strings.Builder
++	for _, key := range keys {
++		builder.WriteString(dedup[key])
++		builder.WriteByte(0)
++	}
++	if len(keys) == 0 {
++		builder.WriteByte(0)
++	}
++	builder.WriteByte(0)
++	return utf16.Encode([]rune(builder.String())), nil
++}
+diff --git a/backend/internal/service/mistral_acp_proc_unix.go b/backend/internal/service/mistral_acp_proc_unix.go
+new file mode 100644
+index 0000000..e72dac0
+--- /dev/null
++++ b/backend/internal/service/mistral_acp_proc_unix.go
+@@ -0,0 +1,67 @@
++//go:build !windows
++
++package service
++
++import (
++	"errors"
++	"os/exec"
++	"sync"
++	"syscall"
++	"time"
++)
++
++// startACPChild launches vibe-acp in its own process group so that Kill and
++// Wait also reap grandchildren.
++func startACPChild(executable string, args, env []string, dir string) (*acpChild, error) {
++	parent, child, err := openACPPipes()
++	if err != nil {
++		return nil, err
++	}
++	cmd := exec.Command(executable, args...)
++	cmd.Env, cmd.Dir = env, dir
++	cmd.Stdin, cmd.Stdout, cmd.Stderr = child[0], child[1], child[2]
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
++	if err := cmd.Start(); err != nil {
++		closeACPPipes(parent, child)
++		return nil, err
++	}
++	// Close the child ends in the parent so EOF is observed cleanly.
++	closeACPPipes(child)
++	pgid := cmd.Process.Pid
++	var stateMu sync.Mutex
++	waited := false
++	return &acpChild{
++		Stdin:  parent[0],
++		Stdout: parent[1],
++		Stderr: parent[2],
++		Wait: func() error {
++			err := cmd.Wait()
++			stateMu.Lock()
++			waited = true
++			stateMu.Unlock()
++			if pgid > 1 {
++				_ = syscall.Kill(-pgid, syscall.SIGKILL)
++				for range 50 {
++					wpid, werr := syscall.Wait4(-pgid, nil, syscall.WNOHANG, nil)
++					if wpid > 0 || errors.Is(werr, syscall.EINTR) {
++						continue
++					}
++					if wpid == 0 && werr == nil {
++						time.Sleep(time.Millisecond)
++						continue
++					}
++					break
++				}
++			}
++			return err
++		},
++		Kill: func() error {
++			stateMu.Lock()
++			defer stateMu.Unlock()
++			if waited || pgid <= 1 {
++				return nil
++			}
++			return syscall.Kill(-pgid, syscall.SIGKILL)
++		},
++	}, nil
++}
+diff --git a/backend/internal/service/mistral_acp_proc_windows.go b/backend/internal/service/mistral_acp_proc_windows.go
+new file mode 100644
+index 0000000..a13cfd3
+--- /dev/null
++++ b/backend/internal/service/mistral_acp_proc_windows.go
+@@ -0,0 +1,140 @@
++//go:build windows
++
++package service
++
++import (
++	"fmt"
++	"runtime"
++	"strings"
++	"sync"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++// startACPChild launches vibe-acp suspended inside a kill-on-close Job Object
++// so that Kill terminates the whole process tree.
++func startACPChild(executable string, args, env []string, dir string) (*acpChild, error) {
++	parent, child, err := openACPPipes()
++	if err != nil {
++		return nil, err
++	}
++	ok := false
++	defer func() {
++		if !ok {
++			closeACPPipes(parent, child)
++		}
++	}()
++	handles := []windows.Handle{windows.Handle(child[0].Fd()), windows.Handle(child[1].Fd()), windows.Handle(child[2].Fd())}
++	for _, h := range handles {
++		if err := windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
++			return nil, err
++		}
++	}
++	attrs, err := windows.NewProcThreadAttributeList(1)
++	if err != nil {
++		return nil, err
++	}
++	defer attrs.Delete()
++	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
++		return nil, err
++	}
++	job, err := windows.CreateJobObject(nil, nil)
++	if err != nil {
++		return nil, err
++	}
++	defer func() {
++		if !ok {
++			windows.CloseHandle(job)
++		}
++	}()
++	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
++	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
++	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
++		return nil, err
++	}
++	var jobMu sync.Mutex
++	jobClosed := false
++	closeJob := func() {
++		jobMu.Lock()
++		defer jobMu.Unlock()
++		if !jobClosed {
++			jobClosed = true
++			windows.CloseHandle(job)
++		}
++	}
++	terminateJob := func() error {
++		jobMu.Lock()
++		defer jobMu.Unlock()
++		if jobClosed {
++			return nil
++		}
++		return windows.TerminateJobObject(job, 1)
++	}
++	app, err := windows.UTF16PtrFromString(executable)
++	if err != nil {
++		return nil, err
++	}
++	escaped := make([]string, 0, len(args)+1)
++	escaped = append(escaped, syscall.EscapeArg(executable))
++	for _, arg := range args {
++		escaped = append(escaped, syscall.EscapeArg(arg))
++	}
++	command, err := windows.UTF16PtrFromString(strings.Join(escaped, " "))
++	if err != nil {
++		return nil, err
++	}
++	var dirPtr *uint16
++	if dir != "" {
++		if dirPtr, err = windows.UTF16PtrFromString(dir); err != nil {
++			return nil, err
++		}
++	}
++	environment, err := buildWindowsEnvBlock(env)
++	if err != nil {
++		return nil, err
++	}
++	si := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
++	si.Cb, si.Flags = uint32(unsafe.Sizeof(si)), windows.STARTF_USESTDHANDLES
++	si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[2]
++	var pi windows.ProcessInformation
++	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_NO_WINDOW)
++	err = windows.CreateProcess(app, command, nil, nil, true, flags, &environment[0], dirPtr, &si.StartupInfo, &pi)
++	runtime.KeepAlive(handles)
++	runtime.KeepAlive(environment)
++	if err != nil {
++		return nil, err
++	}
++	// The child inherited its ends; release the parent copies so EOF propagates.
++	closeACPPipes(child)
++	defer windows.CloseHandle(pi.Thread)
++	if err := windows.AssignProcessToJobObject(job, pi.Process); err != nil {
++		windows.TerminateProcess(pi.Process, 1)
++		windows.CloseHandle(pi.Process)
++		return nil, err
++	}
++	if _, err := windows.ResumeThread(pi.Thread); err != nil {
++		_ = terminateJob()
++		windows.CloseHandle(pi.Process)
++		return nil, err
++	}
++	ok = true
++	return &acpChild{Stdin: parent[0], Stdout: parent[1], Stderr: parent[2],
++		Kill: terminateJob,
++		Wait: func() error {
++			defer closeJob()
++			defer windows.CloseHandle(pi.Process)
++			if _, err := windows.WaitForSingleObject(pi.Process, windows.INFINITE); err != nil {
++				return err
++			}
++			var code uint32
++			if err := windows.GetExitCodeProcess(pi.Process, &code); err != nil {
++				return err
++			}
++			if code != 0 {
++				return fmt.Errorf("vibe-acp exited with code %d", code)
++			}
++			return nil
++		}}, nil
++}
