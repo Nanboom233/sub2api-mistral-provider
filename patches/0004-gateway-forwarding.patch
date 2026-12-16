@@ -27,10 +27,10 @@ index 319131c..0c94411 100644
  	if account.RoutesProtocolByInbound() {
 diff --git a/backend/internal/service/mistral_acp.go b/backend/internal/service/mistral_acp.go
 new file mode 100644
-index 0000000..7bd37af
+index 0000000..b7b3406
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp.go
-@@ -0,0 +1,993 @@
+@@ -0,0 +1,981 @@
 +package service
 +
 +import (
@@ -44,7 +44,6 @@ index 0000000..7bd37af
 +	"fmt"
 +	"io"
 +	"net/http"
-+	"os"
 +	"regexp"
 +	"slices"
 +	"strconv"
@@ -81,19 +80,6 @@ index 0000000..7bd37af
 +	closed  bool
 +}
 +
-+func (s *OpenAIGatewayService) mistralDataDir() string {
-+	if s.cfg != nil && strings.TrimSpace(s.cfg.Plugins.DataDir) != "" {
-+		return strings.TrimSpace(s.cfg.Plugins.DataDir)
-+	}
-+	if base := strings.TrimSpace(os.Getenv("DATA_DIR")); base != "" {
-+		return base
-+	}
-+	if info, err := os.Stat("/app/data"); err == nil && info.IsDir() {
-+		return "/app/data"
-+	}
-+	return "./data"
-+}
-+
 +// mistralACPRuntime starts the vibe-acp manager on first use. A failed start
 +// is retried by the next request.
 +func (s *OpenAIGatewayService) mistralACPRuntime(ctx context.Context) (*mistralACPManager, error) {
@@ -112,7 +98,7 @@ index 0000000..7bd37af
 +		runtimeCtx, cancel := context.WithCancel(context.Background())
 +		rt.ready, rt.cancel = ready, cancel
 +		go func() {
-+			manager, err := newMistralACPManager(runtimeCtx, s.mistralDataDir(), sysutil.MemoryLimitBytes(), s.httpUpstream)
++			manager, err := newMistralACPManager(runtimeCtx, mistralDataDir(s.cfg), sysutil.MemoryLimitBytes(), s.httpUpstream)
 +			var closeManager *mistralACPManager
 +			rt.mu.Lock()
 +			if rt.closed && err == nil {
@@ -168,6 +154,8 @@ index 0000000..7bd37af
 +		case <-closeCtx.Done():
 +		}
 +	}
++	// Stop a background install that the admin started and wait for it.
++	cancelACPInstall(closeCtx, mistralACPRootDir(s.cfg))
 +}
 +
 +// beginMistralForward attaches the per-request Mistral state and returns the

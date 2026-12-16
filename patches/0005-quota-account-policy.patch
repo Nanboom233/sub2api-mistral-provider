@@ -953,3 +953,44 @@ index c7fa4bb..60c7b7e 100644
  	if account.IsBedrock() {
  		if handled, disable := s.handleBedrockUpstreamError(ctx, account, statusCode, upstreamMsg, firstRequestedModel(requestedModel)); handled {
  			return disable
+diff --git a/backend/internal/server/routes/admin.go b/backend/internal/server/routes/admin.go
+index 058d52f..dc6b18d 100644
+--- a/backend/internal/server/routes/admin.go
++++ b/backend/internal/server/routes/admin.go
+@@ -66,6 +66,10 @@ func RegisterAdminRoutes(
+ 		// 国产供应商（kimi/zhipu/deepseek）额度与余额
+ 		registerCNProviderRoutes(admin, h)
+ 
++		// Mistral Vibe ACP runtime status and install
++		admin.GET("/mistral/acp/status", h.Admin.Account.GetMistralACPStatus)
++		admin.POST("/mistral/acp/install", h.Admin.Account.InstallMistralACP)
++
+ 		// 代理管理
+ 		registerProxyRoutes(admin, h, stepUpAuth)
+ 
+diff --git a/backend/internal/handler/admin/mistral_acp_handler.go b/backend/internal/handler/admin/mistral_acp_handler.go
+new file mode 100644
+index 0000000..eef1853
+--- /dev/null
++++ b/backend/internal/handler/admin/mistral_acp_handler.go
+@@ -0,0 +1,20 @@
++package admin
++
++import (
++	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++)
++
++// GetMistralACPStatus reports the managed vibe-acp runtime status.
++// GET /admin/mistral/acp/status
++func (h *AccountHandler) GetMistralACPStatus(c *gin.Context) {
++	response.Success(c, service.GetMistralACPInstallStatus(c.Request.Context(), h.cfg))
++}
++
++// InstallMistralACP starts a background install of the vibe-acp runtime and
++// reports the current status.
++// POST /admin/mistral/acp/install
++func (h *AccountHandler) InstallMistralACP(c *gin.Context) {
++	response.Success(c, service.StartMistralACPInstall(h.cfg))
++}

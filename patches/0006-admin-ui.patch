@@ -11,6 +11,64 @@ index 48b3fa4..3491c28 100644
  ];
  
  /** 全部平台全 null 的 map，用于断言归一化默认值 */
+diff --git a/frontend/src/api/admin/index.ts b/frontend/src/api/admin/index.ts
+index 0616449..9f4f1ff 100644
+--- a/frontend/src/api/admin/index.ts
++++ b/frontend/src/api/admin/index.ts
+@@ -19,6 +19,7 @@ import geminiAPI from './gemini'
+ import antigravityAPI from './antigravity'
+ import grokAPI from './grok'
+ import cnProvidersAPI from './cnProviders'
++import mistralAPI from './mistral'
+ import userAttributesAPI from './userAttributes'
+ import opsAPI from './ops'
+ import errorPassthroughAPI from './errorPassthrough'
+@@ -57,6 +58,7 @@ export const adminAPI = {
+   antigravity: antigravityAPI,
+   grok: grokAPI,
+   cnProviders: cnProvidersAPI,
++  mistral: mistralAPI,
+   userAttributes: userAttributesAPI,
+   ops: opsAPI,
+   errorPassthrough: errorPassthroughAPI,
+diff --git a/frontend/src/api/admin/mistral.ts b/frontend/src/api/admin/mistral.ts
+new file mode 100644
+index 0000000..96da070
+--- /dev/null
++++ b/frontend/src/api/admin/mistral.ts
+@@ -0,0 +1,32 @@
++/**
++ * Admin Mistral API endpoints.
++ * Managed vibe-acp runtime status and install.
++ */
++
++import { apiClient } from '../client'
++
++/** Runtime install status matching backend MistralACPInstallStatus. */
++export interface MistralACPInstallStatus {
++  status: 'not_installed' | 'downloading' | 'extracting' | 'installing_glibc' | 'verifying' | 'ready' | 'failed'
++  version: string
++  source?: string
++  downloaded_bytes?: number
++  total_bytes?: number
++  progress: number
++  step?: string
++  error?: string
++}
++
++async function getACPStatus(): Promise<MistralACPInstallStatus> {
++  const { data } = await apiClient.get<MistralACPInstallStatus>('/admin/mistral/acp/status')
++  return data
++}
++
++async function installACP(): Promise<MistralACPInstallStatus> {
++  const { data } = await apiClient.post<MistralACPInstallStatus>('/admin/mistral/acp/install')
++  return data
++}
++
++const mistralAPI = { getACPStatus, installACP }
++
++export default mistralAPI
 diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
 index 7bd8ead..9843ac8 100644
 --- a/frontend/src/components/account/AccountUsageCell.vue
@@ -32,10 +90,23 @@ index 7bd8ead..9843ac8 100644
    cnQuotaCellVisible as cnQuotaCellVisibleFn,
    cnBalanceCellVisible as cnBalanceCellVisibleFn,
 diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
-index 05afebd..ba31d2b 100644
+index 05afebd..36d28c3 100644
 --- a/frontend/src/components/account/CreateAccountModal.vue
 +++ b/frontend/src/components/account/CreateAccountModal.vue
-@@ -3374,6 +3374,12 @@
+@@ -745,6 +745,12 @@
+         </div>
+       </div>
+ 
++      <MistralACPRuntimeField
++        v-if="mistralACPActive"
++        :active="show"
++        @update:block-reason="mistralACPBlockReason = $event"
++      />
++
+       <!-- Account Mode Selection (Kimi / Zhipu / DeepSeek) -->
+       <div v-if="isCNPlatform && !isOpenCodeGoPlatform">
+         <label class="input-label">{{ t('admin.accounts.cnProviders.accountMode.title') }}</label>
+@@ -3374,6 +3380,12 @@
          </div>
        </div>
  
@@ -48,16 +119,96 @@ index 05afebd..ba31d2b 100644
        <div>
          <div class="mb-1 flex items-center gap-2">
            <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
-@@ -4410,6 +4416,8 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
+@@ -4044,41 +4056,43 @@
+         <button @click="handleClose" type="button" class="btn btn-secondary">
+           {{ t('common.cancel') }}
+         </button>
+-        <button
+-          type="submit"
+-          form="create-account-form"
+-          :disabled="submitting"
+-          class="btn btn-primary"
+-          data-tour="account-form-submit"
+-        >
+-          <svg
+-            v-if="submitting"
+-            class="-ml-1 mr-2 h-4 w-4 animate-spin"
+-            fill="none"
+-            viewBox="0 0 24 24"
++        <MistralHoverTooltip :text="submitting ? '' : mistralACPBlockReason">
++          <button
++            type="submit"
++            form="create-account-form"
++            :disabled="submitting || Boolean(mistralACPBlockReason)"
++            class="btn btn-primary"
++            data-tour="account-form-submit"
+           >
+-            <circle
+-              class="opacity-25"
+-              cx="12"
+-              cy="12"
+-              r="10"
+-              stroke="currentColor"
+-              stroke-width="4"
+-            ></circle>
+-            <path
+-              class="opacity-75"
+-              fill="currentColor"
+-              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+-            ></path>
+-          </svg>
+-          {{
+-            isOAuthFlow
+-              ? t('common.next')
+-              : submitting
+-                ? t('admin.accounts.creating')
+-                : t('common.create')
+-          }}
+-        </button>
++            <svg
++              v-if="submitting"
++              class="-ml-1 mr-2 h-4 w-4 animate-spin"
++              fill="none"
++              viewBox="0 0 24 24"
++            >
++              <circle
++                class="opacity-25"
++                cx="12"
++                cy="12"
++                r="10"
++                stroke="currentColor"
++                stroke-width="4"
++              ></circle>
++              <path
++                class="opacity-75"
++                fill="currentColor"
++                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
++              ></path>
++            </svg>
++            {{
++              isOAuthFlow
++                ? t('common.next')
++                : submitting
++                  ? t('admin.accounts.creating')
++                  : t('common.create')
++            }}
++          </button>
++        </MistralHoverTooltip>
+       </div>
+       <div v-else class="flex justify-between gap-3">
+         <button type="button" class="btn btn-secondary" @click="goBackToBasicInfo">
+@@ -4410,6 +4424,10 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
  import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
  import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
  import Toggle from '@/components/common/Toggle.vue'
 +import MistralAccountFields from './MistralAccountFields.vue'
++import MistralACPRuntimeField from './MistralACPRuntimeField.vue'
++import MistralHoverTooltip from './MistralHoverTooltip.vue'
 +import { applyMistralExtra } from './mistralAccount'
  import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
  import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
  import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
-@@ -4510,7 +4518,7 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
+@@ -4510,7 +4528,7 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
  const baseUrlHint = computed(() => {
    if (form.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
    if (form.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
@@ -66,7 +217,7 @@ index 05afebd..ba31d2b 100644
    return t('admin.accounts.baseUrlHint')
  })
  
-@@ -4543,6 +4551,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
+@@ -4543,6 +4561,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
  
  const apiKeyValuePlaceholder = computed(() => {
    switch (form.platform) {
@@ -75,7 +226,7 @@ index 05afebd..ba31d2b 100644
      case 'openai':
        return 'sk-proj-...'
      case 'gemini':
-@@ -4661,6 +4671,7 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
+@@ -4661,6 +4681,7 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
  // ── 国产供应商（Kimi / Zhipu / DeepSeek）账号类型、API 协议与端点 ──
  // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 openCodeAccountMode。
  const accountMode = ref<string>('payg')
@@ -83,7 +234,23 @@ index 05afebd..ba31d2b 100644
  const openCodeAccountMode = ref<OpenCodeAccountMode>('zen')
  // Ollama Cloud 双额度模式：legacy（5h/7d 滚动窗口）/ credits（月度美元信用池）。
  const ollamaAccountMode = ref<OllamaCloudAccountMode>('ollama_legacy')
-@@ -5564,6 +5575,9 @@ watch(
+@@ -5367,6 +5388,15 @@ const form = reactive({
+   group_ids: [] as number[],
+   expires_at: null as number | null
+ })
++const mistralACPActive = computed(
++  () => form.platform === 'mistral' && accountCategory.value === 'apikey' && resolveProviderAccountMode('mistral', accountMode.value) === 'vibe_acp'
++)
++const mistralACPBlockReason = ref('')
++watch([mistralACPActive, () => props.show], ([active, visible]) => {
++  if (!active || !visible) {
++    mistralACPBlockReason.value = ''
++  }
++}, { flush: 'sync' })
+ 
+ // Helper to check if current type needs OAuth flow
+ const isOAuthFlow = computed(() => {
+@@ -5564,6 +5594,9 @@ watch(
        anthropicAPIKeyAuthScheme.value = 'x_api_key'
        webSearchEmulationMode.value = 'default'
      }
@@ -93,15 +260,27 @@ index 05afebd..ba31d2b 100644
      // 请求头覆写为平台相关配置（常用头集合不同），切换平台时清空，
      // 避免上一平台的配置行被提交到新平台账号
      headerOverrideEnabled.value = false
-@@ -5985,6 +5999,7 @@ const resetForm = () => {
+@@ -5985,6 +6018,8 @@ const resetForm = () => {
    upstreamGroupSyncEnabled.value = false
    createSchedulingThresholdOverrideEnabled.value = false
    createSchedulingThresholdOverrideValue.value = 100
 +  mistralAllowApiFallback.value = false
++  mistralACPBlockReason.value = ''
    editQuotaLimit.value = null
    editQuotaDailyLimit.value = null
    editQuotaWeeklyLimit.value = null
-@@ -6605,7 +6620,8 @@ const handleSubmit = async () => {
+@@ -6311,6 +6346,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
+ }
+ 
+ const handleSubmit = async () => {
++  // The Mistral ACP runtime must be ready before a Vibe ACP account is sent.
++  if (mistralACPBlockReason.value) {
++    return
++  }
+   // For OAuth-based type, handle OAuth flow (goes to step 2)
+   if (isOAuthFlow.value) {
+     if (!isGrokSSOInputMethod.value && !form.name.trim()) {
+@@ -6605,7 +6644,8 @@ const handleSubmit = async () => {
    }
  
    form.credentials = credentials
@@ -112,7 +291,7 @@ index 05afebd..ba31d2b 100644
    await doCreateAccount({
      ...form,
 diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
-index c7709c3..bbe8a6c 100644
+index c7709c3..b5cb929 100644
 --- a/frontend/src/components/account/EditAccountModal.vue
 +++ b/frontend/src/components/account/EditAccountModal.vue
 @@ -57,7 +57,9 @@
@@ -126,7 +305,19 @@ index c7709c3..bbe8a6c 100644
              "
            />
            <p v-if="baseUrlHint" class="input-hint">{{ baseUrlHint }}</p>
-@@ -271,7 +273,9 @@
+@@ -162,6 +164,11 @@
+             </button>
+           </div>
+         </div>
++        <MistralACPRuntimeField
++          v-if="mistralACPActive"
++          :active="show"
++          @update:block-reason="mistralACPBlockReason = $event"
++        />
+         <!-- Ollama Cloud credits 模式的月度信用额度（USD）：额度分母 -->
+         <div v-if="isOllamaCreditsAccount" data-testid="edit-ollama-monthly-credit">
+           <label class="input-label">{{ t('admin.accounts.ollamaCloud.accountMode.monthlyCreditUsd') }}</label>
+@@ -271,7 +278,9 @@
                      ? 'sk-...'
                      : account.platform === 'grok'
                        ? 'xai-...'
@@ -137,7 +328,7 @@ index c7709c3..bbe8a6c 100644
              "
            />
            <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
-@@ -1954,6 +1958,12 @@
+@@ -1954,6 +1963,12 @@
          <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
        </div>
  
@@ -150,16 +341,84 @@ index c7709c3..bbe8a6c 100644
        <UpstreamRequestIdHeaderField
          v-model="upstreamRequestIdHeader"
          :platform="account.platform"
-@@ -3560,6 +3570,8 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
+@@ -3470,35 +3485,37 @@
+         <button @click="handleClose" type="button" class="btn btn-secondary">
+           {{ t('common.cancel') }}
+         </button>
+-        <button
+-          type="submit"
+-          form="edit-account-form"
+-          :disabled="submitting"
+-          class="btn btn-primary"
+-          data-tour="account-form-submit"
+-        >
+-          <svg
+-            v-if="submitting"
+-            class="-ml-1 mr-2 h-4 w-4 animate-spin"
+-            fill="none"
+-            viewBox="0 0 24 24"
++        <MistralHoverTooltip :text="submitting ? '' : mistralACPBlockReason">
++          <button
++            type="submit"
++            form="edit-account-form"
++            :disabled="submitting || Boolean(mistralACPBlockReason)"
++            class="btn btn-primary"
++            data-tour="account-form-submit"
+           >
+-            <circle
+-              class="opacity-25"
+-              cx="12"
+-              cy="12"
+-              r="10"
+-              stroke="currentColor"
+-              stroke-width="4"
+-            ></circle>
+-            <path
+-              class="opacity-75"
+-              fill="currentColor"
+-              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+-            ></path>
+-          </svg>
+-          {{ submitting ? t('admin.accounts.updating') : t('common.update') }}
+-        </button>
++            <svg
++              v-if="submitting"
++              class="-ml-1 mr-2 h-4 w-4 animate-spin"
++              fill="none"
++              viewBox="0 0 24 24"
++            >
++              <circle
++                class="opacity-25"
++                cx="12"
++                cy="12"
++                r="10"
++                stroke="currentColor"
++                stroke-width="4"
++              ></circle>
++              <path
++                class="opacity-75"
++                fill="currentColor"
++                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
++              ></path>
++            </svg>
++            {{ submitting ? t('admin.accounts.updating') : t('common.update') }}
++          </button>
++        </MistralHoverTooltip>
+       </div>
+     </template>
+   </BaseDialog>
+@@ -3560,6 +3577,10 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
  import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
  import GroupSelector from '@/components/common/GroupSelector.vue'
  import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 +import MistralAccountFields from './MistralAccountFields.vue'
++import MistralACPRuntimeField from './MistralACPRuntimeField.vue'
++import MistralHoverTooltip from './MistralHoverTooltip.vue'
 +import { applyMistralExtra } from './mistralAccount'
  import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
  import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
  import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
-@@ -3772,7 +3784,7 @@ const baseUrlHint = computed(() => {
+@@ -3772,7 +3793,7 @@ const baseUrlHint = computed(() => {
    if (!props.account) return t('admin.accounts.baseUrlHint')
    if (props.account.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
    if (props.account.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
@@ -168,15 +427,24 @@ index c7709c3..bbe8a6c 100644
    return t('admin.accounts.baseUrlHint')
  })
  
-@@ -3836,6 +3848,7 @@ const editApiProtocol = ref<CnApiProtocol>('adaptive')
+@@ -3836,6 +3857,16 @@ const editApiProtocol = ref<CnApiProtocol>('adaptive')
  const editOpenCodeGoProtocolRules = ref<OpenCodeGoProtocolRule[]>(cloneOpenCodeGoProtocolRules())
  // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 editOpenCodeAccountMode。
  const editAccountMode = ref<string>('payg')
 +const mistralAllowApiFallback = ref(false)
++const mistralACPActive = computed(
++  () => props.account?.platform === 'mistral' && props.account?.type === 'apikey' && resolveProviderAccountMode('mistral', editAccountMode.value) === 'vibe_acp'
++)
++const mistralACPBlockReason = ref('')
++watch([mistralACPActive, () => props.show], ([active, visible]) => {
++  if (!active || !visible) {
++    mistralACPBlockReason.value = ''
++  }
++}, { flush: 'sync' })
  const editOpenCodeAccountMode = ref<OpenCodeAccountMode>('go')
  // 国产厂商的接入模式只有 payg / coding。
  const cnPresetMode = computed<CnAccountMode>(() => (editAccountMode.value === 'coding' ? 'coding' : 'payg'))
-@@ -4801,6 +4814,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+@@ -4801,6 +4832,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
    mixedChannelWarningRawMessage.value = ''
    mixedChannelWarningAction.value = null
    form.name = newAccount.name
@@ -184,7 +452,7 @@ index c7709c3..bbe8a6c 100644
    form.notes = newAccount.notes || ''
    form.proxy_id = newAccount.proxy_id
    form.concurrency = newAccount.concurrency
-@@ -5090,6 +5104,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+@@ -5090,6 +5122,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
        if (!cnSupportsNativeResponses(newAccount.platform, currentOpenCodeOrCNMode()) && editApiProtocol.value === 'responses') {
          editApiProtocol.value = 'chat_completions'
        }
@@ -194,7 +462,18 @@ index c7709c3..bbe8a6c 100644
        const adaptiveDefaults = defaultCNAdaptiveBaseUrls(newAccount.platform, currentOpenCodeOrCNMode())
        const storedBaseUrls = (credentials.api_base_urls as Record<string, unknown> | undefined) || {}
        const legacyBaseUrl = typeof credentials.base_url === 'string' ? credentials.base_url.trim() : ''
-@@ -6697,6 +6714,10 @@ const handleSubmit = async () => {
+@@ -5875,6 +5910,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
+ 
+ const handleSubmit = async () => {
+   if (!props.account) return
++  // The Mistral ACP runtime must be ready before a Vibe ACP account is sent.
++  if (mistralACPBlockReason.value) {
++    return
++  }
+   const accountID = props.account.id
+ 
+   if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
+@@ -6697,6 +6736,10 @@ const handleSubmit = async () => {
        updatePayload.extra = newExtra
      }
  
@@ -205,6 +484,230 @@ index c7709c3..bbe8a6c 100644
      // 上游ID头名只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。
      const nextUpstreamRequestIdHeader = upstreamRequestIdHeader.value.trim()
      if (nextUpstreamRequestIdHeader !== readUpstreamRequestIdHeader(props.account.extra)) {
+diff --git a/frontend/src/components/account/MistralACPRuntimeField.vue b/frontend/src/components/account/MistralACPRuntimeField.vue
+new file mode 100644
+index 0000000..32ec506
+--- /dev/null
++++ b/frontend/src/components/account/MistralACPRuntimeField.vue
+@@ -0,0 +1,218 @@
++<script setup lang="ts">
++import { computed, onBeforeUnmount, ref, watch } from 'vue'
++import { useI18n } from 'vue-i18n'
++import { adminAPI } from '@/api/admin'
++import type { MistralACPInstallStatus } from '@/api/admin/mistral'
++import MistralHoverTooltip from './MistralHoverTooltip.vue'
++
++const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
++const emit = defineEmits<{ 'update:blockReason': [reason: string] }>()
++
++const { t } = useI18n()
++const POLL_INTERVAL = 500
++type FieldStatus = MistralACPInstallStatus['status'] | 'checking'
++interface RuntimeState {
++  status: FieldStatus
++  progress: number
++  downloadedBytes: number
++  totalBytes: number
++  step: string
++  error: string
++}
++
++const createInitialState = (): RuntimeState => ({
++  status: 'checking',
++  progress: 0,
++  downloadedBytes: 0,
++  totalBytes: 0,
++  step: '',
++  error: ''
++})
++
++const state = ref<RuntimeState>(createInitialState())
++const startingInstall = ref(false)
++// requestToken rejects stale replies after a newer request, deactivation, or unmount.
++let requestToken = 0
++let pollTimer: ReturnType<typeof setTimeout> | undefined
++
++const isInstalling = computed(() =>
++  ['downloading', 'extracting', 'installing_glibc', 'verifying'].includes(state.value.status)
++)
++const statusLabelMap = computed<Record<FieldStatus, string>>(() => ({
++  checking: t('admin.accounts.mistral.acpStatusChecking'),
++  not_installed: t('admin.accounts.mistral.acpStatusNotInstalled'),
++  downloading: t('admin.accounts.mistral.acpStatusDownloading'),
++  extracting: t('admin.accounts.mistral.acpStatusExtracting'),
++  installing_glibc: t('admin.accounts.mistral.acpStatusInstallingGlibc', { step: state.value.step }),
++  verifying: t('admin.accounts.mistral.acpStatusVerifying'),
++  ready: t('admin.accounts.mistral.acpStatusReady'),
++  failed: t('admin.accounts.mistral.acpStatusFailed')
++}))
++const statusToneMap = computed<Record<FieldStatus, string>>(() => {
++  const activeTone = 'bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300'
++  return {
++    checking: activeTone,
++    not_installed: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300',
++    downloading: activeTone,
++    extracting: activeTone,
++    installing_glibc: activeTone,
++    verifying: activeTone,
++    ready: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300',
++    failed: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
++  }
++})
++const statusLabel = computed(() => statusLabelMap.value[state.value.status] ?? '')
++const statusTone = computed(() => statusToneMap.value[state.value.status] ?? statusToneMap.value.checking)
++
++const downloadDisabledReason = computed(() => {
++  if (state.value.status === 'checking') {
++    return t('admin.accounts.mistral.acpCheckingHint')
++  }
++  if (startingInstall.value || isInstalling.value) {
++    return t('admin.accounts.mistral.acpInstallingHint')
++  }
++  return ''
++})
++const blockReason = computed(() => {
++  if (!props.active || state.value.status === 'ready') {
++    return ''
++  }
++  if (state.value.status === 'checking') {
++    return t('admin.accounts.mistral.acpCheckingHint')
++  }
++  if (startingInstall.value || isInstalling.value) {
++    return t('admin.accounts.mistral.acpInstallingSubmitHint')
++  }
++  if (state.value.status === 'failed') {
++    return state.value.error || t('admin.accounts.mistral.acpDownloadFailed')
++  }
++  return t('admin.accounts.mistral.acpInstallRequiredHint')
++})
++const buttonLabel = computed(() => {
++  if (startingInstall.value || state.value.status === 'downloading') {
++    return t('admin.accounts.mistral.acpDownloadingButton')
++  }
++  if (isInstalling.value) {
++    return t('admin.accounts.mistral.acpInstallingButton')
++  }
++  if (state.value.status === 'failed') {
++    return t('admin.accounts.mistral.acpRetryButton')
++  }
++  return t('admin.accounts.mistral.acpDownloadButton')
++})
++const clampedProgress = computed(() => Math.min(100, Math.max(0, state.value.progress)))
++const formatMB = (bytes: number) => (bytes / 1024 / 1024).toFixed(1)
++const progressText = computed(() => {
++  const percent = `${clampedProgress.value}%`
++  if (state.value.totalBytes > 0) {
++    return `${percent} · ${formatMB(state.value.downloadedBytes)} / ${formatMB(state.value.totalBytes)} MB`
++  }
++  if (state.value.downloadedBytes > 0) {
++    return `${formatMB(state.value.downloadedBytes)} MB`
++  }
++  return percent
++})
++
++watch(blockReason, (reason) => {
++  emit('update:blockReason', reason)
++}, { immediate: true, flush: 'sync' })
++
++function clearPoll() {
++  if (pollTimer !== undefined) {
++    clearTimeout(pollTimer)
++    pollTimer = undefined
++  }
++}
++
++async function runStatusRequest(call: () => Promise<MistralACPInstallStatus>, markStarting = false) {
++  clearPoll()
++  if (!props.active) {
++    return
++  }
++  const current = ++requestToken
++  if (markStarting) {
++    startingInstall.value = true
++  }
++  try {
++    const value = await call()
++    if (current !== requestToken || !props.active) {
++      return
++    }
++    state.value = {
++      status: value.status,
++      progress: value.progress,
++      downloadedBytes: value.downloaded_bytes ?? 0,
++      totalBytes: value.total_bytes ?? 0,
++      step: value.step ?? '',
++      error: value.error ?? ''
++    }
++  } catch (failure: unknown) {
++    if (current !== requestToken || !props.active) {
++      return
++    }
++    state.value = {
++      ...state.value,
++      status: 'failed',
++      error: (failure as { message?: string })?.message || t('common.error')
++    }
++    return
++  } finally {
++    if (markStarting && current === requestToken && props.active) {
++      startingInstall.value = false
++    }
++  }
++  if (current === requestToken && props.active && isInstalling.value) {
++    pollTimer = setTimeout(() => void runStatusRequest(() => adminAPI.mistral.getACPStatus()), POLL_INTERVAL)
++  }
++}
++
++function startDownload() {
++  if (downloadDisabledReason.value) {
++    return
++  }
++  void runStatusRequest(() => adminAPI.mistral.installACP(), true)
++}
++
++watch(() => props.active, (active) => {
++  requestToken += 1
++  clearPoll()
++  startingInstall.value = false
++  state.value = createInitialState()
++  if (active) {
++    void runStatusRequest(() => adminAPI.mistral.getACPStatus())
++  }
++}, { immediate: true, flush: 'sync' })
++
++onBeforeUnmount(() => {
++  requestToken += 1
++  clearPoll()
++})
++</script>
++
++<template>
++  <div class="flex flex-col gap-1.5">
++    <div class="flex items-center gap-3">
++      <span class="input-label !mb-0">{{ t('admin.accounts.mistral.acpRuntimeTitle') }}</span>
++      <span
++        data-testid="mistral-acp-status"
++        :class="['rounded-md px-2 py-0.5 text-[10px] font-medium', statusTone]"
++      >{{ statusLabel }}</span>
++      <MistralHoverTooltip v-if="state.status !== 'ready'" :text="downloadDisabledReason" class="ml-auto">
++        <button
++          type="button"
++          data-testid="mistral-acp-download"
++          class="btn btn-secondary btn-sm"
++          :disabled="!!downloadDisabledReason"
++          @click="startDownload"
++        >{{ buttonLabel }}</button>
++      </MistralHoverTooltip>
++    </div>
++    <div v-if="isInstalling" class="flex items-center gap-2" data-testid="mistral-acp-progress">
++      <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
++        <div class="h-full bg-green-500 transition-all duration-300" :style="{ width: `${clampedProgress}%` }"></div>
++      </div>
++      <span class="shrink-0 text-[10px] text-gray-500 dark:text-gray-400">{{ progressText }}</span>
++    </div>
++    <p v-if="state.status === 'failed'" role="alert" class="text-xs text-amber-600 dark:text-amber-400" data-testid="mistral-acp-error">{{ state.error || t('admin.accounts.mistral.acpDownloadFailed') }}</p>
++  </div>
++</template>
 diff --git a/frontend/src/components/account/MistralAccountFields.vue b/frontend/src/components/account/MistralAccountFields.vue
 new file mode 100644
 index 0000000..5e5f515
@@ -233,6 +736,116 @@ index 0000000..5e5f515
 +      :aria-label="t('admin.accounts.mistral.allowApiFallback')"
 +    />
 +  </div>
++</template>
+diff --git a/frontend/src/components/account/MistralHoverTooltip.vue b/frontend/src/components/account/MistralHoverTooltip.vue
+new file mode 100644
+index 0000000..20aeac8
+--- /dev/null
++++ b/frontend/src/components/account/MistralHoverTooltip.vue
+@@ -0,0 +1,104 @@
++<script setup lang="ts">
++/**
++ * Shows a dark tooltip near its trigger when text is set. The tooltip opens on
++ * pointer hover and keyboard focus, and teleports to body so scroll containers
++ * and sticky headers do not clip it.
++ */
++import { nextTick, ref, watch } from 'vue'
++import { getTooltipPosition } from '@/utils/floatingPanel'
++
++const props = defineProps<{ text?: string }>()
++
++const triggerRef = ref<HTMLElement | null>(null)
++const tooltipRef = ref<HTMLElement | null>(null)
++const visible = ref(false)
++const pos = ref({ top: '', left: '', arrowLeft: '50%', below: false })
++
++const updatePosition = () => {
++  if (!triggerRef.value || !tooltipRef.value) {
++    return
++  }
++  const rect = triggerRef.value.getBoundingClientRect()
++  const tipRect = tooltipRef.value.getBoundingClientRect()
++  const next = getTooltipPosition(rect, { width: tipRect.width, height: tipRect.height }, window.innerWidth, window.innerHeight)
++  pos.value = {
++    top: `${next.top}px`,
++    left: `${next.left}px`,
++    arrowLeft: tipRect.width >= 20 ? `${Math.max(10, Math.min(rect.left + rect.width / 2 - next.left, tipRect.width - 10))}px` : '50%',
++    below: next.top >= rect.bottom
++  }
++}
++
++const open = () => {
++  if (props.text) {
++    visible.value = true
++  }
++}
++
++const close = () => {
++  visible.value = false
++}
++
++const onFocusOut = (event: FocusEvent) => {
++  if (event.relatedTarget instanceof Node && triggerRef.value?.contains(event.relatedTarget)) {
++    return
++  }
++  close()
++}
++
++watch([visible, () => props.text], ([openState, text], _, onCleanup) => {
++  if (!text) {
++    visible.value = false
++    return
++  }
++  if (!openState) {
++    return
++  }
++  let active = true
++  window.addEventListener('scroll', updatePosition, true)
++  window.addEventListener('resize', updatePosition)
++  void nextTick(() => {
++    if (active) {
++      updatePosition()
++    }
++  })
++  onCleanup(() => {
++    active = false
++    window.removeEventListener('scroll', updatePosition, true)
++    window.removeEventListener('resize', updatePosition)
++  })
++})
++</script>
++
++<template>
++  <span
++    ref="triggerRef"
++    class="inline-flex"
++    :tabindex="text ? 0 : undefined"
++    @mouseenter="open"
++    @mouseleave="close"
++    @focusin="open"
++    @focusout="onFocusOut"
++  >
++    <slot />
++    <Teleport to="body">
++      <div
++        v-if="visible && text"
++        ref="tooltipRef"
++        role="tooltip"
++        class="pointer-events-none fixed z-[99999] w-max max-w-xs rounded-lg bg-gray-900 px-3 py-1.5 text-xs text-white shadow-xl ring-1 ring-white/10 dark:bg-gray-800"
++        :style="{ top: pos.top, left: pos.left }"
++      >
++        {{ text }}
++        <span
++          :class="[
++            'absolute h-2 w-2 -translate-x-1/2 rotate-45 bg-gray-900 dark:bg-gray-800',
++            pos.below ? '-top-1' : '-bottom-1'
++          ]"
++          :style="{ left: pos.arrowLeft }"
++          aria-hidden="true"
++        />
++      </div>
++    </Teleport>
++  </span>
 +</template>
 diff --git a/frontend/src/components/account/MistralQuotaCell.vue b/frontend/src/components/account/MistralQuotaCell.vue
 new file mode 100644
@@ -650,10 +1263,10 @@ index f5d2000..54c837d 100644
    ]
  }
 diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
-index fe4b213..a83aafe 100644
+index fe4b213..b518336 100644
 --- a/frontend/src/i18n/locales/en/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/en/admin/accounts.ts
-@@ -7,6 +7,13 @@ export default {
+@@ -7,6 +7,31 @@ export default {
        enableAutoRefresh: 'Enable auto refresh',
        refreshInterval5s: '5 seconds',
        refreshInterval10s: '10 seconds',
@@ -662,16 +1275,34 @@ index fe4b213..a83aafe 100644
 +        vibeACP: 'Vibe ACP',
 +        allowApiFallback: 'Use API budget when Vibe budget is exhausted',
 +        vibeBudget: 'Vibe',
-+        apiBudget: 'API'
++        apiBudget: 'API',
++        acpRuntimeTitle: 'vibe-acp Runtime',
++        acpStatusChecking: 'Checking...',
++        acpStatusNotInstalled: 'Not Installed',
++        acpStatusDownloading: 'Downloading',
++        acpStatusExtracting: 'Extracting',
++        acpStatusInstallingGlibc: 'GLIBC {step}',
++        acpStatusVerifying: 'Verifying',
++        acpStatusReady: 'Ready',
++        acpStatusFailed: 'Failed',
++        acpDownloadButton: 'Download',
++        acpDownloadingButton: 'Downloading...',
++        acpInstallingButton: 'Installing...',
++        acpRetryButton: 'Retry',
++        acpCheckingHint: 'Checking vibe-acp runtime status',
++        acpInstallingHint: 'vibe-acp runtime installation in progress',
++        acpInstallRequiredHint: 'Download and verify the vibe-acp runtime first',
++        acpInstallingSubmitHint: 'Wait for the vibe-acp runtime installation to finish',
++        acpDownloadFailed: 'Failed to install vibe-acp runtime',
 +      },
        refreshInterval15s: '15 seconds',
        refreshInterval30s: '30 seconds',
        autoRefreshCountdown: 'Auto refresh: {seconds}s',
 diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
-index b2c799b..fa97d17 100644
+index b2c799b..d06101a 100644
 --- a/frontend/src/i18n/locales/zh/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
-@@ -7,6 +7,13 @@ export default {
+@@ -7,6 +7,31 @@ export default {
        enableAutoRefresh: '启用自动刷新',
        refreshInterval5s: '5 秒',
        refreshInterval10s: '10 秒',
@@ -680,7 +1311,25 @@ index b2c799b..fa97d17 100644
 +        vibeACP: 'Vibe ACP',
 +        allowApiFallback: 'Vibe 额度耗尽后使用 API 额度',
 +        vibeBudget: 'Vibe',
-+        apiBudget: 'API'
++        apiBudget: 'API',
++        acpRuntimeTitle: 'vibe-acp 运行时',
++        acpStatusChecking: '检测中...',
++        acpStatusNotInstalled: '未安装',
++        acpStatusDownloading: '下载中',
++        acpStatusExtracting: '解压中',
++        acpStatusInstallingGlibc: '安装依赖 {step}',
++        acpStatusVerifying: '验证中',
++        acpStatusReady: '已就绪',
++        acpStatusFailed: '安装失败',
++        acpDownloadButton: '下载',
++        acpDownloadingButton: '下载中...',
++        acpInstallingButton: '安装中...',
++        acpRetryButton: '重试',
++        acpCheckingHint: '正在检测 vibe-acp 运行时状态',
++        acpInstallingHint: 'vibe-acp 运行时安装进行中',
++        acpInstallRequiredHint: '请先下载并验证 vibe-acp 运行时',
++        acpInstallingSubmitHint: '请等待 vibe-acp 运行时安装完成',
++        acpDownloadFailed: 'vibe-acp 运行时安装失败',
 +      },
        refreshInterval15s: '15 秒',
        refreshInterval30s: '30 秒',
