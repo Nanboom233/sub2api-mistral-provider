@@ -6,12 +6,15 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("plugin_build", ROOT / "scripts/build.py")
@@ -30,6 +33,9 @@ def edit_patch(before, after):
 
 
 class BuildTests(unittest.TestCase):
+    def build_env(self, events, **overrides):
+        return patch.dict(build.os.environ, GOWORK="off", SUB2API_TEST_EVENTS=str(events), **overrides)
+
     def fixture(self, directory):
         root = directory / "project"
         root.mkdir()
@@ -69,9 +75,10 @@ class BuildTests(unittest.TestCase):
                 f"with open({str(root / 'events')!r}, 'a') as log: log.write({owner.name!r} + ':python\\n')\n"
             )
             (owner / "tests/test_b.go").write_text(
-                'package main\nimport ("os"; "fmt")\nfunc main() {\n'
-                f' f, err := os.OpenFile({str(root / "events")!r}, os.O_APPEND|os.O_WRONLY, 0600)\n'.replace("'", '"')
-                + f' if err != nil {{ panic(err) }}; defer f.Close(); fmt.Fprintln(f, "{owner.name}:go")\n}}\n'
+                'package main\nimport ("os"; "fmt"; "path/filepath")\nfunc main() {\n'
+                ' owner := filepath.Base(filepath.Dir(os.Getenv("SUB2API_ASSETS")))\n'
+                ' f, err := os.OpenFile(os.Getenv("SUB2API_TEST_EVENTS"), os.O_APPEND|os.O_WRONLY, 0600)\n'
+                ' if err != nil { panic(err) }; defer f.Close(); fmt.Fprintln(f, owner + ":go")\n}\n'
             )
         event_path = json.dumps(str(root / "events"))
         native = root / "plugins/alpha/tests"
@@ -82,7 +89,7 @@ class BuildTests(unittest.TestCase):
             ' if value() != 21 || upstreamPrivateFixture() != 21 { t.Fatal("private package context was lost") }\n'
             ' record(t, "alpha:native-first")\n}\n'
             "func record(t *testing.T, value string) {\n"
-            f" f, err := os.OpenFile({event_path}, os.O_APPEND|os.O_WRONLY, 0600)\n"
+            ' f, err := os.OpenFile(os.Getenv("SUB2API_TEST_EVENTS"), os.O_APPEND|os.O_WRONLY, 0600)\n'
             " if err != nil { t.Fatal(err) }; defer f.Close(); fmt.Fprintln(f, value)\n}\n"
         )
         (native / "test_c_second_test.go").write_text(
@@ -123,12 +130,15 @@ class BuildTests(unittest.TestCase):
             (output / "linux-amd64" / name).write_text("previous " + name)
         return root, seed
 
-    def runner(self, seed, calls, failure=None, output=None):
+    def runner(self, seed, calls, failure=None, output=None, trace_installer=None):
         real_run = build.run
 
         def run(argv, cwd, env=None):
             args = list(map(str, argv))
             calls.append(args)
+            if args[:2] in (["go", "build"], ["go", "test"]):
+                self.assertEqual("GOCACHE" in env, "GOCACHE" in build.os.environ)
+                self.assertEqual(env.get("GOCACHE"), build.os.environ.get("GOCACHE"))
             if args[:2] == ["git", "clone"]:
                 if failure == "source":
                     raise subprocess.CalledProcessError(1, args)
@@ -152,18 +162,31 @@ class BuildTests(unittest.TestCase):
             elif args[:2] in (["go", "get"], ["go", "mod"]):
                 pass
             elif args[:2] == ["go", "build"]:
+                if args[-1] == ".":
+                    self.assertIn(f"-gcflags={build.INSTALLER_GCFLAGS}", args)
+                    selected = sorted(path.name for path in (Path(cwd) / "payloads").iterdir())
+                    self.assertEqual(selected, sorted({f'{env["GOOS"]}-{env["GOARCH"]}.gz', f'linux-{env["GOARCH"]}.gz'}))
+                    for name in selected:
+                        self.assertEqual((Path(cwd) / "payloads" / name).read_bytes()[4:8], b"\x00\x00\x00\x00")
+                else:
+                    self.assertNotIn(f"-gcflags={build.INSTALLER_GCFLAGS}", args)
                 if failure == "server" and args[-1] != "." or failure == "installer" and args[-1] == ".":
                     raise subprocess.CalledProcessError(1, args)
                 self.assertIn((env["GOOS"], env["GOARCH"]), build.TARGETS)
                 self.assertEqual(env["CGO_ENABLED"], "0")
                 metadata = "main.buildVersion" if args[-1] == "." else "main.Version"
                 self.assertIn(f"{metadata}=1.2.3-rc.4", next(arg for arg in args if arg.startswith("-ldflags=")))
-                if args[-1] == ".":
-                    self.assertEqual(env["GOCACHE"], str(Path(cwd).parent / "installer-gocache"))
-                    selected = sorted(path.name for path in (Path(cwd) / "payloads").iterdir())
-                    self.assertEqual(selected, sorted({f'{env["GOOS"]}-{env["GOARCH"]}.gz', f'linux-{env["GOARCH"]}.gz'}))
                 if failure != "publish-missing" or args[-1] != ".":
                     Path(args[args.index("-o") + 1]).write_bytes(b"built output")
+            elif trace_installer is not None and args[:2] == ["go", "test"] and Path(cwd).name == "installer":
+                completed = subprocess.run(
+                    ["go", "test", "-x", *args[2:]], cwd=cwd, env=env, text=True, capture_output=True, check=False,
+                )
+                if completed.returncode != 0:
+                    sys.stderr.write(completed.stdout)
+                    sys.stderr.write(completed.stderr)
+                    raise subprocess.CalledProcessError(completed.returncode, completed.args)
+                trace_installer.append(completed.stderr)
             else:
                 if output is None:
                     real_run(argv, cwd, env)
@@ -189,15 +212,16 @@ class BuildTests(unittest.TestCase):
                 self.assertFalse(request.has_header("Authorization"))
             self.assertEqual(build.build_environment(TAG)["GOFLAGS"], "-mod=readonly -trimpath -gcflags=all=-dwarf=false")
             selected = ["darwin-arm64"]
-            with patch.object(build, "run", self.runner(seed, calls)), patch.object(build.platform, "machine", return_value="x86_64"), patch.dict(build.os.environ, {"GITHUB_OUTPUT": str(directory / "outputs")}):
+            with (
+                patch.object(build, "run", self.runner(seed, calls)),
+                patch.object(build.platform, "machine", return_value="x86_64"),
+                self.build_env(root / "events", GITHUB_OUTPUT=str(directory / "outputs")),
+            ):
                 build.run_stage(root, workspace, "source", tag, selected)
                 outputs = dict(line.split("=", 1) for line in (directory / "outputs").read_text().splitlines())
                 self.assertEqual(outputs, {"tag": tag, "pnpm": build.PNPM, "platforms": "darwin-arm64"})
                 self.assertTrue(all(path.read_text().startswith("previous ") for path in (root / "dist/build/linux-amd64").iterdir()))
-                (workspace / "installer-gocache").mkdir()
-                (workspace / "installer-gocache/marker").write_text("cached")
                 artifacts = build.run_stage(root, workspace, "resume", tag, selected)
-            self.assertFalse((workspace / "installer-gocache").exists())
             self.assertEqual([item.read_bytes() for item in artifacts], [b"built output"] * 2)
             expected = {
                 f"darwin-arm64/sub2api-plugins{'-installer' if installer else ''}-{TAG}-darwin-arm64"
@@ -210,6 +234,8 @@ class BuildTests(unittest.TestCase):
             ])
             native_calls = [call for call in calls if call[:2] == ["go", "test"]]
             self.assertEqual(len(native_calls), 1)
+            self.assertNotIn(f"-gcflags={build.INSTALLER_GCFLAGS}", native_calls[0])
+            self.assertFalse(any(arg.startswith("-ldflags=-X sub2api-plugins-installer.buildVersion=") for arg in native_calls[0]))
             self.assertEqual(native_calls[0][native_calls[0].index("-run") + 1], "^(TestFirst|TestSecond)$")
             self.assertFalse((workspace / "source/backend/internal/eval/test_c_first_test.go").exists())
             self.assertEqual(list((workspace / "source/frontend/src").iterdir()), [])
@@ -236,7 +262,11 @@ class BuildTests(unittest.TestCase):
             root, seed = self.fixture(directory)
             plugin = root / "plugins/alpha"
             (plugin / "scripts/installer").mkdir(parents=True)
-            shutil.copyfile(root / "scripts/installer/main.go", plugin / "scripts/installer/main.go")
+            (plugin / "scripts/installer/main.go").write_text(
+                'package main\nimport "embed"\n'
+                "//go:embed payloads licenses\nvar assets embed.FS\n"
+                "var buildVersion string\nfunc main() {}\n"
+            )
             (plugin / "tests/test_a.py").write_text(
                 "import os\nfrom pathlib import Path\n"
                 "source = Path(os.environ['SUB2API_SOURCE'])\n"
@@ -251,16 +281,21 @@ class BuildTests(unittest.TestCase):
                 "// sub2api-package: installer\n"
                 'package main\nimport ("fmt"; "os"; "testing")\n'
                 "func TestCommonInstaller(t *testing.T) {\n"
-                f" f, err := os.OpenFile({json.dumps(str(root / 'events'))}, os.O_APPEND|os.O_WRONLY, 0600)\n"
+                ' f, err := os.OpenFile(os.Getenv("SUB2API_TEST_EVENTS"), os.O_APPEND|os.O_WRONLY, 0600)\n'
                 ' if err != nil { t.Fatal(err) }; defer f.Close(); fmt.Fprintln(f, "alpha:common-installer")\n}\n'
             )
             workspace = directory / "workspace"
             workspace.mkdir()
             calls = []
-            with patch.dict(build.os.environ, {"UPSTREAM_TAG": TAG}), patch.object(build.urllib.request, "urlopen") as lookup:
+            traces = []
+            with (
+                patch.object(build, "run", self.runner(seed, calls, trace_installer=traces)),
+                patch.object(build.platform, "machine", return_value="x86_64"),
+                self.build_env(root / "events", UPSTREAM_TAG=TAG),
+                patch.object(build.urllib.request, "urlopen") as lookup,
+            ):
                 tag = build.resolve_upstream_tag()
                 lookup.assert_not_called()
-            with patch.object(build, "run", self.runner(seed, calls)), patch.object(build.platform, "machine", return_value="x86_64"):
                 selected = ["linux-amd64"]
                 artifacts = build.build(plugin, workspace, tag, selected)
             self.assertEqual([item.read_bytes() for item in artifacts], [b"built output"] * 2)
@@ -268,6 +303,17 @@ class BuildTests(unittest.TestCase):
                 "alpha:python", "alpha:go", "alpha:native-first", "alpha:native-second",
                 "alpha:node", "alpha:vue", "alpha:common-build", "alpha:common-installer",
             ])
+            installer_test, = [call for call in calls if call[:2] == ["go", "test"] and "^(TestCommonInstaller)$" in call]
+            self.assertIn(f"-gcflags={build.INSTALLER_GCFLAGS}", installer_test)
+            self.assertIn(f"-ldflags=-X sub2api-plugins-installer.buildVersion={TAG.removeprefix('v')}", installer_test)
+            self.assertEqual(len(traces), 1)
+            work_ids = re.findall(
+                r'compile(?:\.exe)?"? -o "?\$WORK(?:\\+|/)(b\d+)(?:\\+|/)_pkg_\.a\b[^\n]*-p sub2api-plugins-installer\b[^\n]*-buildid=',
+                traces[0],
+            )
+            self.assertTrue(work_ids)
+            for work_id in set(work_ids):
+                self.assertIsNone(re.search(rf'cp "?\$WORK(?:\\+|/){work_id}(?:\\+|/)_pkg_\.a\b', traces[0]))
             patches = [Path(call[-1]).name for call in calls if call[:2] == ["git", "apply"]]
             self.assertEqual(patches, ["a.patch", "z.patch"])
             self.assertEqual((workspace / "installer/licenses/LICENSE").read_text(), "alpha license\n")
@@ -287,13 +333,15 @@ class BuildTests(unittest.TestCase):
                     native.write_text(native.read_text().replace('record(t, "alpha:native-first")', 't.Fatal("native fixture failure")'))
                 workspace = directory / "workspace"
                 workspace.mkdir()
-                if failure not in ("release", "source", "patch"):
-                    (workspace / "installer-gocache").mkdir()
-                    (workspace / "installer-gocache/marker").write_text("cached")
                 calls = []
                 with tempfile.TemporaryFile(mode="w+") as output:
                     try:
-                        with redirect_stdout(output), redirect_stderr(output), patch.object(build, "run", self.runner(seed, calls, failure, output)), patch.dict(build.os.environ, {"UPSTREAM_TAG": ""}), patch.object(build.urllib.request, "urlopen", side_effect=OSError("Release lookup failed")):
+                        with (
+                            redirect_stdout(output), redirect_stderr(output),
+                            patch.object(build, "run", self.runner(seed, calls, failure, output)),
+                            self.build_env(root / "events", UPSTREAM_TAG=""),
+                            patch.object(build.urllib.request, "urlopen", side_effect=OSError("Release lookup failed")),
+                        ):
                             with self.assertRaises((OSError, RuntimeError, subprocess.CalledProcessError)) as caught:
                                 tag = build.resolve_upstream_tag() if failure == "release" else TAG
                                 build.build(root, workspace, tag)
@@ -310,8 +358,6 @@ class BuildTests(unittest.TestCase):
                             self.assertFalse(any(call[0] == "node" for call in calls))
                         if failure == "vue":
                             self.assertEqual(list((workspace / "source/frontend/src").iterdir()), [])
-                        if failure not in ("release", "source", "patch"):
-                            self.assertFalse((workspace / "installer-gocache").exists())
                         for name in (build.artifact_name("linux", "amd64", TAG), build.artifact_name("linux", "amd64", TAG, installer=True)):
                             self.assertEqual((root / "dist/build/linux-amd64" / name).read_text(), "previous " + name)
                     except Exception:

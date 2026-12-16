@@ -8,12 +8,8 @@ from pathlib import Path
 COMMON_TESTS = {"test_build.py", "test_installer_test.go"}
 
 
-def test_entries(owner, tree, env, run, installer=None, common=None):
-    goflags = env.get("GOFLAGS", "").split()
-    for flag in ("-trimpath", "-gcflags=all=-dwarf=false"):
-        if flag not in goflags:
-            goflags.append(flag)
-    context = dict(env, GOFLAGS=" ".join(goflags), SUB2API_SOURCE=str(tree), SUB2API_ASSETS=str(owner / "assets"))
+def test_entries(owner, tree, env, run, installer, common, installer_gcflags):
+    context = dict(env, SUB2API_SOURCE=str(tree), SUB2API_ASSETS=str(owner / "assets"))
     if installer is not None:
         context["SUB2API_INSTALLER_SOURCE"] = str(installer)
     entries = sorted(path for path in (owner / "tests").glob("test_*") if path.is_file() and (path.suffix in (".py", ".go", ".cjs") or path.name.endswith(".test.ts")))
@@ -64,8 +60,13 @@ def test_entries(owner, tree, env, run, installer=None, common=None):
                 copied.append(destination)
                 names.extend(name for name in re.findall(r"^func\s+(Test\w+)\s*\(", source.read_text(), re.MULTILINE) if name != "TestMain")
             pattern = "^(" + "|".join(dict.fromkeys(names)) + ")$"
-            run_env = dict(context, GOCACHE=str(installer.parent / "installer-gocache")) if target == "installer" else context
-            run(["go", "test", "-tags=unit", "-failfast", "-run", pattern, "."], package, run_env)
+            command = ["go", "test", "-tags=unit", "-failfast", "-run", pattern, "."]
+            if target == "installer":
+                command[2:2] = [
+                    f"-gcflags={installer_gcflags}",
+                    f"-ldflags=-X sub2api-plugins-installer.buildVersion={context['SUB2API_BUILD_VERSION']}",
+                ]
+            run(command, package, context)
         finally:
             for destination in copied:
                 destination.unlink()

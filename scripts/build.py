@@ -15,12 +15,18 @@ import sys
 import tempfile
 import urllib.request
 
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = "https://github.com/Wei-Shaw/sub2api.git"
 PNPM = "pnpm@12.16.1"
 TARGETS = (("linux", "amd64"), ("linux", "arm64"), ("darwin", "amd64"), ("darwin", "arm64"), ("windows", "amd64"))
 PTERM = "github.com/pterm/pterm@v0.12.84"
 GO_BUILD_FLAGS = "-trimpath -gcflags=all=-dwarf=false"
+# Go 1.27.4/1.27.5 (cmd/go/internal/work/buildid.go:696-714) skips the GOCACHE
+# archive write for the command-line package with -buildid=.
+# Dependencies keep -gcflags=all=-dwarf=false from GOFLAGS and stay cached.
+INSTALLER_GCFLAGS = "-dwarf=false -buildid="
 
 
 def resolve_upstream_tag():
@@ -83,7 +89,7 @@ def apply_patches(tree, plugins):
 
 def test_entries(owner, tree, env, installer=None, common=None):
     support = runpy.run_path(str(ROOT / "tests/support.py"))
-    support["test_entries"](owner, tree, env, run, installer, common)
+    support["test_entries"](owner, tree, env, run, installer, common, INSTALLER_GCFLAGS)
 
 
 def collect_licenses(staging, root, plugins):
@@ -207,7 +213,11 @@ def embed_payloads(workspace, staging, tag, targets):
     for target in sorted(set(targets)):
         system, arch = target.split("-")
         binary = workspace / "binaries" / artifact_name(system, arch, tag)
-        with binary.open("rb") as original, gzip.open(payloads / (target + ".gz"), "wb") as compressed:
+        with (
+            binary.open("rb") as original,
+            (payloads / (target + ".gz")).open("wb") as raw,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed,
+        ):
             shutil.copyfileobj(original, compressed)
 
 
@@ -234,18 +244,14 @@ def prepare(root, workspace, tag):
     test_entries(root, tree, env, staging, common=True if root in plugins else None)
 
 
-def installer_cache(workspace):
-    return workspace / "installer-gocache"
-
-
 def installer(workspace, tag, target):
     system, arch = target.split("-")
     staging = workspace / "installer"
     embed_payloads(workspace, staging, tag, (target, f"linux-{arch}"))
     binary = workspace / "installers" / artifact_name(system, arch, tag, installer=True)
     binary.parent.mkdir(exist_ok=True)
-    env = dict(build_environment(tag), GOOS=system, GOARCH=arch, CGO_ENABLED="0", GOCACHE=str(installer_cache(workspace)))
-    run(["go", "build", "-trimpath", f"-ldflags=-s -w -X main.buildVersion={tag.removeprefix('v')}", "-o", binary, "."], staging, env)
+    env = dict(build_environment(tag), GOOS=system, GOARCH=arch, CGO_ENABLED="0")
+    run(["go", "build", f"-gcflags={INSTALLER_GCFLAGS}", "-trimpath", f"-ldflags=-s -w -X main.buildVersion={tag.removeprefix('v')}", "-o", binary, "."], staging, env)
     return binary
 
 
@@ -273,15 +279,12 @@ def build(root, workspace, tag, selected=None):
 
 
 def resume(root, workspace, tag, selected):
-    try:
-        prepare(root, workspace, tag)
-        for target in sorted(set(required_servers(selected)) - set(common_targets())):
-            server(workspace, tag, target)
-        for target in selected:
-            installer(workspace, tag, target)
-        return publish(root, workspace, tag, selected)
-    finally:
-        shutil.rmtree(installer_cache(workspace), ignore_errors=True)
+    prepare(root, workspace, tag)
+    for target in sorted(set(required_servers(selected)) - set(common_targets())):
+        server(workspace, tag, target)
+    for target in selected:
+        installer(workspace, tag, target)
+    return publish(root, workspace, tag, selected)
 
 
 def stage_outputs(tag, selected):

@@ -101,17 +101,25 @@ jobs:
           python3 scripts/build.py
           source_sha="$(git rev-parse HEAD)"
           printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
-      - name: Load caches
+      - name: Load dependency caches
         uses: actions/cache/restore@v6.1.0
         id: dependencies
         with:
           path: |
             ${{ env.GOMODCACHE }}
-            ${{ env.GOCACHE }}
             ${{ env.pnpm_config_store_dir }}
-          key: dependencies-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ steps.node.outputs.node-version }}-${{ steps.source.outputs.pnpm }}-${{ hashFiles('dist/work/source/backend/go.mod', 'dist/work/source/backend/go.sum', 'dist/work/source/frontend/pnpm-lock.yaml', 'scripts/build.py') }}-${{ github.sha }}
+          key: dependencies-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ steps.node.outputs.node-version }}-${{ steps.source.outputs.pnpm }}-${{ hashFiles('dist/work/source/backend/go.mod', 'dist/work/source/backend/go.sum', 'dist/work/source/frontend/pnpm-lock.yaml') }}
           restore-keys: |
-            dependencies-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ steps.node.outputs.node-version }}-${{ steps.source.outputs.pnpm }}-${{ hashFiles('dist/work/source/backend/go.mod', 'dist/work/source/backend/go.sum', 'dist/work/source/frontend/pnpm-lock.yaml', 'scripts/build.py') }}-
+            dependencies-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ steps.node.outputs.node-version }}-${{ steps.source.outputs.pnpm }}-
+      - name: Load Go build cache
+        uses: actions/cache/restore@v6.1.0
+        id: gocache
+        with:
+          path: ${{ env.GOCACHE }}
+          key: gocache-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('dist/work/source/backend/go.mod', 'dist/work/source/backend/go.sum', 'scripts/build.py') }}-${{ github.sha }}-${{ steps.source.outputs.platforms }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('dist/work/source/backend/go.mod', 'dist/work/source/backend/go.sum', 'scripts/build.py') }}-
+            gocache-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
       - name: Test and build selected platforms
         env:
           SUB2API_BUILD_STAGE: resume
@@ -145,15 +153,20 @@ jobs:
                 await client.uploadArtifact(name, [path.join(directory, name)], directory, {skipArchive: true});
               }
             }
-      - name: Save caches
+      - name: Save dependency caches
         uses: actions/cache/save@v6.1.0
         if: ${{ steps.dependencies.outputs.cache-hit != 'true' }}
         with:
           path: |
             ${{ env.GOMODCACHE }}
-            ${{ env.GOCACHE }}
             ${{ env.pnpm_config_store_dir }}
           key: ${{ steps.dependencies.outputs.cache-primary-key }}
+      - name: Save Go build cache
+        uses: actions/cache/save@v6.1.0
+        if: ${{ steps.gocache.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ env.GOCACHE }}
+          key: ${{ steps.gocache.outputs.cache-primary-key }}
       - name: Publish Release
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
         env:
