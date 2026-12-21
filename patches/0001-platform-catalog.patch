@@ -1,8 +1,8 @@
 diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
-index 83e6386..49c31e0 100644
+index ea618a5..19ceb9b 100644
 --- a/backend/internal/config/config.go
 +++ b/backend/internal/config/config.go
-@@ -2233,6 +2233,7 @@ func setDefaults() {
+@@ -2239,6 +2239,7 @@ func setDefaults() {
  		"opencode.ai",
  		"ollama.com",
  		"www.ollama.com",
@@ -70,16 +70,17 @@ index 3696db6..aaff7c4 100644
  )
  
 diff --git a/backend/internal/handler/admin/account_handler.go b/backend/internal/handler/admin/account_handler.go
-index 0700da6..775f9bf 100644
+index 0700da6..f934a99 100644
 --- a/backend/internal/handler/admin/account_handler.go
 +++ b/backend/internal/handler/admin/account_handler.go
-@@ -2982,6 +2982,14 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
+@@ -2982,6 +2982,15 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
  		return
  	}
  
 +	if account.Platform == service.PlatformMistral && len(account.GetModelMapping()) == 0 {
-+		models := make([]claude.Model, 0, len(service.DefaultMistralModelIDs()))
-+		for _, id := range service.DefaultMistralModelIDs() {
++		defaultIDs := service.DefaultMistralModelIDs()
++		models := make([]claude.Model, 0, len(defaultIDs))
++		for _, id := range defaultIDs {
 +			models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id})
 +		}
 +		response.Success(c, models)
@@ -89,10 +90,10 @@ index 0700da6..775f9bf 100644
  	if account.IsTypeSafe() {
  		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
 diff --git a/backend/internal/handler/gateway_handler.go b/backend/internal/handler/gateway_handler.go
-index 1b5bd2f..353d202 100644
+index 566bcec..eceb592 100644
 --- a/backend/internal/handler/gateway_handler.go
 +++ b/backend/internal/handler/gateway_handler.go
-@@ -1469,6 +1469,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
+@@ -1477,6 +1477,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
  		writeModelsList(c, platform, service.DefaultOllamaCloudModelIDs())
  		return
  	}
@@ -103,7 +104,7 @@ index 1b5bd2f..353d202 100644
  
  	writeModelsListResponse(c, claude.DefaultModels)
  }
-@@ -1564,7 +1568,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
+@@ -1572,7 +1576,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
  		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
  			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
  			// default 分支是 Claude 列表），composite 下只暴露账号映射键。
@@ -112,7 +113,7 @@ index 1b5bd2f..353d202 100644
  				platformModels = defaultModelIDsForPlatform(platform)
  			}
  		}
-@@ -1760,6 +1764,8 @@ func defaultModelIDsForPlatform(platform string) []string {
+@@ -1768,6 +1772,8 @@ func defaultModelIDsForPlatform(platform string) []string {
  		return []string{"jev-latest"}
  	case service.PlatformOllamaCloud:
  		return service.DefaultOllamaCloudModelIDs()
@@ -155,10 +156,10 @@ index f95437e..b7da7eb 100644
  					"auth_source_default_github_platform_quotas": null,
  					"auth_source_default_google_platform_quotas": null,
 diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
-index b1d4899..397112a 100644
+index fc171cd..ddf5f1d 100644
 --- a/backend/internal/service/account.go
 +++ b/backend/internal/service/account.go
-@@ -1727,6 +1727,9 @@ func (a *Account) GetAPIProtocol() string {
+@@ -1730,6 +1730,9 @@ func (a *Account) GetAPIProtocol() string {
  	case APIProtocolAdaptive:
  		return APIProtocolAdaptive
  	case APIProtocolAnthropic:
@@ -267,32 +268,29 @@ index 310014e..fd55322 100644
  	// account rows. Scheduling-threshold evaluation never pauses kiro accounts.
 diff --git a/backend/internal/service/mistral.go b/backend/internal/service/mistral.go
 new file mode 100644
-index 0000000..70b290b
+index 0000000..e14c550
 --- /dev/null
 +++ b/backend/internal/service/mistral.go
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,435 @@
 +package service
 +
 +import (
 +	"bytes"
 +	"context"
++	"crypto/sha256"
 +	"encoding/json"
 +	"errors"
 +	"fmt"
-+	"io"
 +	"net/http"
 +	"net/url"
 +	"regexp"
 +	"slices"
 +	"strconv"
 +	"strings"
-+	"sync"
-+	"sync/atomic"
 +	"time"
 +
 +	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 +	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
-+	"github.com/tidwall/gjson"
 +	"go.uber.org/zap"
 +)
 +
@@ -303,19 +301,46 @@ index 0000000..70b290b
 +	mistralDefaultWalletCooldown = 6 * time.Hour
 +	mistralMaxWalletCooldown     = 32 * 24 * time.Hour
 +	mistralUpstreamLimitReason   = "mistral_upstream_limit"
-+	mistralBudgetExhaustedReason = "mistral_budget_exhausted"
++	MistralUsageSnapshotKey      = "mistral_usage_snapshot"
 +	mistralBudgetScopeKey        = "mistral:budget"
 +)
 +
-+// mistralWallets are the two Mistral budgets. Snapshot keys use
-+// mistral_<wallet>_<field>; cooldown scopes use mistral:<wallet>.
 +var mistralWallets = [2]string{"vibe", "api"}
 +
-+func mistralWalletKey(wallet, field string) string { return "mistral_" + wallet + "_" + field }
++func mistralProxyURL(account *Account) string {
++	if account.ProxyID != nil && account.Proxy != nil {
++		return account.Proxy.URL()
++	}
++	return ""
++}
 +
-+// MistralRateLimitScopeKeys lists every model_rate_limits scope that Mistral
-+// owns, so that identity changes can clear them.
-+var MistralRateLimitScopeKeys = []string{"mistral:shared", "mistral:vibe", "mistral:api", "mistral:overage"}
++func withoutHTTPUpstreamProfile(ctx context.Context) context.Context {
++	return context.WithValue(ctx, httpUpstreamProfileContextKey{}, HTTPUpstreamProfileDefault)
++}
++
++func MistralQuotaIdentityKeys() [7]string {
++	return [7]string{"api_key", "base_url", "api_base_urls", "api_protocol", "account_mode", credKeyHeaderOverrideEnabled, credKeyHeaderOverrides}
++}
++
++func mistralIdentityCreds(credentials map[string]any) [7]any {
++	var values [7]any
++	for i, key := range MistralQuotaIdentityKeys() {
++		values[i] = credentials[key]
++	}
++	return values
++}
++
++func MistralQuotaConnectionKey(account *Account) string {
++	if account == nil {
++		return ""
++	}
++	var proxy any
++	if p := account.Proxy; p != nil {
++		proxy = []any{p.ID, p.Protocol, p.Host, p.Port, p.Username, p.Password, p.Status}
++	}
++	identity, _ := json.Marshal([]any{account.Platform, account.Type, mistralIdentityCreds(account.Credentials), account.ProxyID, proxy})
++	return fmt.Sprintf("%x", sha256.Sum256(identity))
++}
 +
 +var mistralModelPrefixes = []string{"mistral-", "ministral-", "codestral", "devstral", "magistral", "pixtral", "mixtral", "open-mistral-", "open-mixtral-", "voxtral"}
 +
@@ -337,16 +362,15 @@ index 0000000..70b290b
 +	return false
 +}
 +
-+var defaultMistralModelIDs = []string{
-+	"mistral-small-latest", "mistral-large-latest", "mistral-medium-latest", "devstral-latest", "codestral-latest",
-+	"mistral-vibe-cli-latest", "mistral-large-4", "mistral-small-2603", "magistral-medium-latest", "magistral-small-latest",
-+	"devstral-small-latest", "pixtral-large-latest", "ministral-14b-latest", "ministral-8b-latest", "ministral-3b-latest",
-+	"open-mistral-nemo", "voxtral-small-latest",
-+}
++func DefaultMistralModelIDs() []string {
++	return []string{
++		"mistral-small-latest", "mistral-large-latest", "mistral-medium-latest", "devstral-latest", "codestral-latest",
++		"mistral-vibe-cli-latest", "mistral-large-4", "mistral-small-2603", "magistral-medium-latest", "magistral-small-latest",
++		"devstral-small-latest", "pixtral-large-latest", "ministral-14b-latest", "ministral-8b-latest", "ministral-3b-latest",
++		"open-mistral-nemo", "voxtral-small-latest",
++	}
 +
-+// DefaultMistralModelIDs returns the Mistral chat models listed when an
-+// account has no model mapping.
-+func DefaultMistralModelIDs() []string { return slices.Clone(defaultMistralModelIDs) }
++}
 +
 +// mistralFamilyPrices is the offline price list (USD per million tokens),
 +// used only when the live LiteLLM catalog has no mistral/<model> entry.
@@ -364,11 +388,15 @@ index 0000000..70b290b
 +// mistralIdentifiedPricing returns an identified LiteLLM "mistral/<model>" token price card.
 +// It does not use offline mistralFamilyPrices prefix guesses.
 +func (s *BillingService) mistralIdentifiedPricing(model string) *LiteLLMModelPricing {
-+	if s == nil || s.pricingService == nil {
-+		return nil
-+	}
 +	bare := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "mistral/")
 +	if !isMistralModel(bare) {
++		return nil
++	}
++	return s.mistralIdentifiedBare(bare)
++}
++
++func (s *BillingService) mistralIdentifiedBare(bare string) *LiteLLMModelPricing {
++	if s == nil || s.pricingService == nil {
 +		return nil
 +	}
 +	if live := s.pricingService.GetIdentifiedModelPricing("mistral/" + bare); live != nil && !live.TokenPricingAbsent {
@@ -384,7 +412,7 @@ index 0000000..70b290b
 +	if !isMistralModel(model) {
 +		return nil
 +	}
-+	if live := s.mistralIdentifiedPricing(model); live != nil {
++	if live := s.mistralIdentifiedBare(model); live != nil {
 +		return &ModelPricing{InputPricePerToken: live.InputCostPerToken, OutputPricePerToken: live.OutputCostPerToken, CacheReadPricePerToken: live.CacheReadInputTokenCost}
 +	}
 +	base := strings.TrimPrefix(model, "ft:")
@@ -396,57 +424,10 @@ index 0000000..70b290b
 +	return nil
 +}
 +
-+// mistralModelMetadata returns the synced upstream metadata for model, if the
-+// admin has synced the account's model catalog.
-+func mistralModelMetadata(account *Account, model string) (UpstreamModelMetadata, bool) {
-+	if account == nil {
-+		return UpstreamModelMetadata{}, false
-+	}
-+	return account.GetUpstreamModelMetadata(strings.TrimPrefix(model, "mistral/"))
-+}
-+
-+var mistralEffortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-+
-+// mistralCoerceEffort maps a requested reasoning effort onto the levels that
-+// the synced metadata declares. ok=false means the field must be removed.
-+// Without metadata the effort passes through unchanged.
-+func mistralCoerceEffort(meta UpstreamModelMetadata, known bool, effort string) (string, bool) {
-+	effort = strings.ToLower(strings.TrimSpace(effort))
-+	if !known || effort == "" {
-+		return effort, effort != ""
-+	}
-+	if meta.Reasoning != nil && !*meta.Reasoning {
-+		return "", false
-+	}
-+	levels := meta.SupportedReasoningLevels
-+	if len(levels) == 0 || slices.Contains(levels, effort) {
-+		return effort, true
-+	}
-+	want := slices.Index(mistralEffortOrder, effort)
-+	best, bestDistance := "", len(mistralEffortOrder)
-+	for _, level := range levels {
-+		if rank := slices.Index(mistralEffortOrder, level); rank >= 0 && want >= 0 {
-+			if distance := max(rank-want, want-rank); distance < bestDistance {
-+				best, bestDistance = level, distance
-+			}
-+		}
-+	}
-+	return best, best != ""
-+}
-+
-+// mistralModelCard builds the vibe-acp capability card from synced metadata.
-+func mistralModelCard(meta UpstreamModelMetadata) acpModelCard {
-+	card := acpModelCard{MaxContextLength: 262144, SupportsImages: true, Reasoning: true}
-+	if meta.ContextWindow > 0 {
-+		card.MaxContextLength = int(meta.ContextWindow)
-+	}
-+	if len(meta.InputModalities) > 0 {
-+		card.SupportsImages = slices.Contains(meta.InputModalities, "image")
-+	}
-+	if meta.Reasoning != nil {
-+		card.Reasoning = *meta.Reasoning
-+	}
-+	return card
++func mistralSnapshotTime(fields map[string]any, key string) time.Time {
++	raw, _ := fields[key].(string)
++	at, _ := time.Parse(time.RFC3339Nano, raw)
++	return at
 +}
 +
 +// mistralAccountSettings reads and validates the account mode and the API
@@ -496,6 +477,7 @@ index 0000000..70b290b
 +	shared, overage := reset("shared"), reset("overage")
 +	walletUntil := [2]time.Time{reset("vibe"), reset("api")}
 +	walletScope := [2]string{"mistral:vibe", "mistral:api"}
++	snapshot, _ := a.Extra[MistralUsageSnapshotKey].(map[string]any)
 +	for i, wallet := range mistralWallets {
 +		extend := func(until time.Time, scope string) {
 +			if until.After(walletUntil[i]) {
@@ -503,16 +485,15 @@ index 0000000..70b290b
 +				walletScope[i] = scope
 +			}
 +		}
-+		payg, paygKnown := a.Extra[mistralWalletKey(wallet, "payg_enabled")].(bool)
-+		resetAt := a.getExtraTime(mistralWalletKey(wallet, "reset_at"))
++		fields, _ := snapshot[wallet].(map[string]any)
++		payg, paygKnown := fields["payg_enabled"].(bool)
++		resetAt := mistralSnapshotTime(fields, "reset_at")
 +		snapshotExpired := !resetAt.IsZero() && !resetAt.After(now)
-+		initialRaw, hasInitial := a.Extra[mistralWalletKey(wallet, "initial_budget")]
-+		hasInitial = hasInitial && initialRaw != nil
-+		initialBudget := parseExtraFloat64(initialRaw)
-+		percentRaw, hasPercent := a.Extra[mistralWalletKey(wallet, "used_percent")]
-+		hasPercent = hasPercent && percentRaw != nil
++		hasInitial, hasPercent := fields["initial_budget"] != nil, fields["used_percent"] != nil
++		zeroBudget := hasInitial && parseExtraFloat64(fields["initial_budget"]) <= 0
++		percentRaw := fields["used_percent"]
 +		exhausted := hasPercent && parseExtraFloat64(percentRaw) >= 100 && !snapshotExpired
-+		if hasInitial && initialBudget <= 0 && paygKnown && !payg {
++		if zeroBudget && paygKnown && !payg {
 +			until := resetAt
 +			if !until.After(now) {
 +				until = now.Add(mistralDefaultWalletCooldown)
@@ -522,12 +503,12 @@ index 0000000..70b290b
 +		}
 +		if exhausted && !payg {
 +			until := resetAt
-+			if updatedAt := a.getExtraTime("mistral_usage_updated_at"); until.IsZero() && !updatedAt.IsZero() && updatedAt.Add(15*time.Minute).After(now) {
++			if updatedAt := mistralSnapshotTime(snapshot, "updated_at"); until.IsZero() && !updatedAt.IsZero() && updatedAt.Add(15*time.Minute).After(now) {
 +				until = updatedAt.Add(15 * time.Minute)
 +			}
 +			extend(until, mistralBudgetScopeKey)
 +		}
-+		if !overage.IsZero() && ((hasInitial && initialBudget <= 0) || exhausted || (!hasPercent && !hasInitial)) {
++		if !overage.IsZero() && (zeroBudget || exhausted || (!hasPercent && !hasInitial)) {
 +			overageUntil := overage
 +			if resetAt.After(now) && resetAt.Before(overageUntil) {
 +				overageUntil = resetAt
@@ -556,97 +537,13 @@ index 0000000..70b290b
 +	}
 +}
 +
-+// mistralRateLimitDiagnostic reports the active Mistral rate limit or budget block for scheduler diagnostics.
-+func (a *Account) mistralRateLimitDiagnostic(now time.Time) (modelRateLimitDiagnostic, bool) {
-+	mode, _, blockedUntil, scope, err := a.mistralLane(now)
-+	if err != nil || mode != "" || !blockedUntil.After(now) {
-+		return modelRateLimitDiagnostic{}, false
-+	}
-+	reason := mistralBudgetExhaustedReason
-+	if scope != mistralBudgetScopeKey {
-+		reason = normalizeModelRateLimitDiagnosticReason(a.modelRateLimitReason(scope))
-+	}
-+	return modelRateLimitDiagnostic{Scope: scope, Reason: reason, Remaining: blockedUntil.Sub(now)}, true
-+}
-+
-+// mistralRequestState is shared by every hop of one Mistral forward, so that
-+// usage, first-token time, and fallback decisions survive lane changes.
-+type mistralRequestState struct {
-+	mu                sync.Mutex
-+	started           time.Time
-+	turn              acpTurnResult
-+	firstTokenMs      *int
-+	model             string
-+	upstreamModel     string
-+	usedACP           bool
-+	returnedHTTPError bool
-+	accountTest       bool
-+	retry             atomic.Bool
-+	walletFallback    atomic.Bool
-+}
-+
-+func (s *mistralRequestState) recordFirstToken(milliseconds int) {
-+	s.mu.Lock()
-+	defer s.mu.Unlock()
-+	if s.firstTokenMs == nil {
-+		s.firstTokenMs = &milliseconds
-+	}
-+}
-+
-+type mistralRequestStateKey struct{}
-+
-+// openAIUpstreamRetryKey caps the shared connection-reset retry at one per
-+// Mistral forward. A wallet fallback re-enters the send path with the same
-+// context, and the shared per-call flag would otherwise allow a second retry.
-+type openAIUpstreamRetryKey struct{}
-+
-+func withMistralRequestState(ctx context.Context, state *mistralRequestState) context.Context {
-+	ctx = context.WithValue(ctx, openAIUpstreamRetryKey{}, &state.retry)
-+	return context.WithValue(ctx, mistralRequestStateKey{}, state)
-+}
-+
-+func ensureMistralRequestState(ctx context.Context, body []byte) (context.Context, *mistralRequestState) {
-+	if state, ok := ctx.Value(mistralRequestStateKey{}).(*mistralRequestState); ok {
-+		return ctx, state
-+	}
-+	state := &mistralRequestState{started: time.Now(), model: gjson.GetBytes(body, "model").String()}
-+	return withMistralRequestState(ctx, state), state
-+}
-+
-+func validateMistralResponsesHistory(body []byte) error {
-+	prev := gjson.GetBytes(body, "previous_response_id")
-+	if !prev.Exists() || prev.Type == gjson.Null || (prev.Type == gjson.String && strings.TrimSpace(prev.String()) == "") {
-+		return nil
-+	}
-+	return errors.New("Mistral requires complete response history")
-+}
-+
-+// mistralClientInputError marks request validation errors that must become
-+// HTTP 400 invalid_request_error replies instead of upstream failures.
-+type mistralClientInputError struct{ err error }
-+
-+func (e *mistralClientInputError) Error() string { return e.err.Error() }
-+func (e *mistralClientInputError) Unwrap() error { return e.err }
-+
-+func mistralClientError(format string, args ...any) error {
-+	return &mistralClientInputError{err: fmt.Errorf(format, args...)}
-+}
-+
-+// mistralUpstreamError is the single classification of a Mistral upstream
-+// error: HTTP status, provider code, wallet scope, Retry-After, and a
-+// redacted client-safe message.
 +type mistralUpstreamError struct {
-+	HTTPStatus   int
-+	ProviderCode int
-+	Scope        string
-+	RetryAfter   time.Duration
-+	Message      string
++	httpStatus, providerCode int
++	scope, message           string
 +}
 +
-+// parseMistralError decodes a Mistral error body (error.code or code as string
-+// or integer; error.message, message, or detail) and maps the code to a scope.
-+func parseMistralError(status int, headers http.Header, body []byte, account *Account, extraSecrets ...string) mistralUpstreamError {
-+	out := mistralUpstreamError{HTTPStatus: status, Message: "Mistral upstream rejected the request"}
++func parseMistralError(status int, body []byte, account *Account, extraSecrets ...string) *mistralUpstreamError {
++	out := &mistralUpstreamError{httpStatus: status, message: "Mistral upstream rejected the request"}
 +	var payload struct {
 +		Error struct {
 +			Code    json.RawMessage `json:"code"`
@@ -661,7 +558,7 @@ index 0000000..70b290b
 +		if len(code) == 0 {
 +			code = payload.Code
 +		}
-+		out.ProviderCode, _ = strconv.Atoi(strings.Trim(string(bytes.TrimSpace(code)), `"`))
++		out.providerCode, _ = strconv.Atoi(strings.Trim(string(bytes.TrimSpace(code)), `"`))
 +		var detail string
 +		if json.Unmarshal(payload.Detail, &detail) != nil {
 +			var items []struct {
@@ -672,56 +569,23 @@ index 0000000..70b290b
 +			}
 +		}
 +		if message := firstNonEmpty(strings.TrimSpace(payload.Error.Message), strings.TrimSpace(payload.Message), strings.TrimSpace(detail)); message != "" {
-+			out.Message = redactMistralText(account, message, extraSecrets...)
++			out.message = redactMistralText(account, message, extraSecrets...)
 +		}
 +	}
-+	now := time.Now()
-+	if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil {
-+		out.RetryAfter = min(resetAt.Sub(now), mistralMaxWalletCooldown)
-+		if out.RetryAfter < 0 {
-+			out.RetryAfter = 0
-+		}
-+	}
-+	code := out.ProviderCode
++	code := out.providerCode
 +	switch {
 +	case status == http.StatusPaymentRequired && code == 2304:
-+		out.Scope = "vibe"
++		out.scope = "vibe"
 +	case status == http.StatusPaymentRequired && (code == 2303 || code == 2314):
-+		out.Scope = "api"
++		out.scope = "api"
 +	case status == http.StatusPaymentRequired && (code == 2300 || code == 2308):
-+		out.Scope = "overage"
-+	case status == http.StatusPaymentRequired && (code == 2302 || code >= 2309 && code <= 2313),
-+		status == http.StatusForbidden && code >= 2305 && code <= 2307:
-+		out.Scope = "shared"
++		out.scope = "overage"
++	case status == http.StatusPaymentRequired, status == http.StatusForbidden && code >= 2305 && code <= 2307:
++		out.scope = "shared"
 +	case status == http.StatusTooManyRequests && (code == 3505 || code == 3801):
-+		out.Scope = "capacity"
++		out.scope = "capacity"
 +	}
 +	return out
-+}
-+
-+// mistralErrorResponse builds a local OpenAI-style JSON error response.
-+func mistralErrorResponse(status int, headers http.Header, errType string, code int, message string) *http.Response {
-+	body := map[string]any{"message": message}
-+	if errType != "" {
-+		body["type"] = errType
-+	}
-+	if code != 0 {
-+		body["code"] = code
-+	}
-+	raw, _ := json.Marshal(map[string]any{"error": body})
-+	header := make(http.Header)
-+	if headers != nil {
-+		header = headers.Clone()
-+	}
-+	for _, key := range []string{"Content-Length", "Content-Encoding", "Location"} {
-+		header.Del(key)
-+	}
-+	header.Set("Content-Type", "application/json")
-+	return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(raw))}
-+}
-+
-+func mistralClientErrorResponse(account *Account, message string) *http.Response {
-+	return mistralErrorResponse(http.StatusBadRequest, nil, "invalid_request_error", 0, redactMistralText(account, message))
 +}
 +
 +var mistralBearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+`)
@@ -738,16 +602,6 @@ index 0000000..70b290b
 +		}
 +	}
 +	return false
-+}
-+
-+func sensitiveHeaderValues(headers http.Header) []string {
-+	var values []string
-+	for name, items := range headers {
-+		if isSensitiveHeaderName(name) {
-+			values = append(values, items...)
-+		}
-+	}
-+	return values
 +}
 +
 +// redactMistralText is the single redaction entry point for Mistral text that
@@ -792,9 +646,9 @@ index 0000000..70b290b
 +// ensureMistralRequestIDHeader copies the first Mistral request id header
 +// into X-Request-Id and returns it.
 +func ensureMistralRequestIDHeader(h http.Header) string {
-+	for _, key := range []string{"X-Request-Id", "Request-Id", "X-Kong-Request-Id", "Mistral-Correlation-Id"} {
++	for i, key := range []string{"X-Request-Id", "Request-Id", "X-Kong-Request-Id", "Mistral-Correlation-Id"} {
 +		if id := strings.TrimSpace(h.Get(key)); id != "" {
-+			if strings.TrimSpace(h.Get("X-Request-Id")) == "" {
++			if i > 0 {
 +				h.Set("X-Request-Id", id)
 +			}
 +			return id
@@ -805,20 +659,23 @@ index 0000000..70b290b
 +
 +// handleMistralUpstreamError stores a scoped wallet cooldown, or an account
 +// rate limit for plain 429 replies with Retry-After.
-+func (s *RateLimitService) handleMistralUpstreamError(ctx context.Context, account *Account, classified mistralUpstreamError) bool {
-+	if account == nil || account.IsPoolMode() || !account.ShouldHandleErrorCode(classified.HTTPStatus) {
++func (s *RateLimitService) handleMistralUpstreamError(ctx context.Context, account *Account, classified *mistralUpstreamError, headers http.Header) bool {
++	if account.IsPoolMode() || !account.ShouldHandleErrorCode(classified.httpStatus) {
 +		return false
 +	}
 +	now := time.Now()
-+	if classified.HTTPStatus == http.StatusTooManyRequests {
-+		// Provider capacity pressure (3505/3801) is transient: store nothing.
-+		if classified.Scope == "capacity" {
++	var delay time.Duration
++	if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil {
++		delay = slices.Max([]time.Duration{0, min(resetAt.Sub(now), mistralMaxWalletCooldown)})
++	}
++	if classified.httpStatus == http.StatusTooManyRequests {
++		if classified.scope == "capacity" {
 +			return true
 +		}
-+		if classified.RetryAfter <= 0 {
++		if delay <= 0 {
 +			return false
 +		}
-+		resetAt := now.Add(classified.RetryAfter)
++		resetAt := now.Add(delay)
 +		s.notifyAccountSchedulingBlocked(account, resetAt, "429")
 +		if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
 +			logger.L().Warn("mistral rate limit write failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -827,16 +684,14 @@ index 0000000..70b290b
 +		account.RateLimitedAt, account.RateLimitResetAt = &now, &resetAt
 +		return true
 +	}
-+	scope := classified.Scope
++	scope := classified.scope
 +	if scope == "" {
-+		if classified.HTTPStatus != http.StatusPaymentRequired {
-+			return false
-+		}
-+		scope = "shared"
++		return false
 +	}
-+	delay := classified.RetryAfter
 +	if delay <= 0 && (scope == "vibe" || scope == "api") {
-+		if resetAt := account.getExtraTime(mistralWalletKey(scope, "reset_at")); resetAt.After(now) {
++		snapshot, _ := account.Extra[MistralUsageSnapshotKey].(map[string]any)
++		wallet, _ := snapshot[scope].(map[string]any)
++		if resetAt := mistralSnapshotTime(wallet, "reset_at"); resetAt.After(now) {
 +			delay = min(resetAt.Sub(now), mistralMaxWalletCooldown)
 +		}
 +	}
@@ -853,7 +708,7 @@ index 0000000..70b290b
 +	return true
 +}
 diff --git a/backend/internal/service/ollama_cloud_scheduling_test.go b/backend/internal/service/ollama_cloud_scheduling_test.go
-index bb15c70..88759af 100644
+index bb15c70..5900742 100644
 --- a/backend/internal/service/ollama_cloud_scheduling_test.go
 +++ b/backend/internal/service/ollama_cloud_scheduling_test.go
 @@ -47,7 +47,7 @@ func TestOllamaCloudPlatform_SchedulerSnapshotPlatforms(t *testing.T) {
@@ -861,7 +716,7 @@ index bb15c70..88759af 100644
  	const groupID int64 = 7701
  	require.Equal(t, len(platforms)*2+2, schedulerCanonicalBucketCount())
 -	require.Equal(t, 30, schedulerCanonicalBucketCount()) // 14 个具体平台
-+	require.Equal(t, 32, schedulerCanonicalBucketCount()) // 15 个具体平台
++	require.Equal(t, 32, schedulerCanonicalBucketCount()) // 15 platforms with two buckets each, plus two mixed buckets.
  
  	buckets := schedulerCanonicalBuckets(groupID)
  	require.Len(t, buckets, schedulerCanonicalBucketCount())
@@ -934,7 +789,7 @@ index d20929b..9d29a93 100644
  	var nilAccount *Account
  	require.False(t, nilAccount.RoutesProtocolByInbound())
 diff --git a/backend/internal/service/provider_profile.go b/backend/internal/service/provider_profile.go
-index 293c911..32071b2 100644
+index 293c911..eca025e 100644
 --- a/backend/internal/service/provider_profile.go
 +++ b/backend/internal/service/provider_profile.go
 @@ -91,6 +91,17 @@ func (p *ProviderProfile) SupportsProtocol(mode, protocol string) bool {
@@ -947,9 +802,9 @@ index 293c911..32071b2 100644
 +		Routing:          ProviderRoutingByInbound,
 +		DefaultTestModel: "mistral-small-latest",
 +		Modes: map[string]ProviderEndpoints{
-+			"vibe_http":     {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
-+			"vibe_acp":      {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
-+			AccountModePayG: {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
++			mistralModeVibeHTTP: {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
++			mistralModeVibeACP:  {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
++			AccountModePayG:     {BaseURLs: map[string]string{APIProtocolChatCompletions: mistralBaseURL}},
 +		},
 +	},
  	PlatformKimi: {
@@ -968,7 +823,7 @@ index 46a898f..b438dc6 100644
  	"googleapis.com",
  	"x.ai",
 diff --git a/backend/internal/service/upstream_models.go b/backend/internal/service/upstream_models.go
-index b0298a7..05a7099 100644
+index f611a2a..55eb334 100644
 --- a/backend/internal/service/upstream_models.go
 +++ b/backend/internal/service/upstream_models.go
 @@ -749,6 +749,8 @@ func matchModelsDevProviderByKnownHost(registry map[string]modelsDevProvider, ac

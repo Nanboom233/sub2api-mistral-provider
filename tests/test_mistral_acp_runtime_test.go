@@ -29,19 +29,10 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
-
-// mistralTUpstream replaces the shared HTTP upstream in runtime tests.
-type mistralTUpstream struct {
-	HTTPUpstream
-	do func(*http.Request) (*http.Response, error)
-}
-
-func (u mistralTUpstream) Do(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-	return u.do(r)
-}
 
 func mistralTSSE(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req-1"}}, Body: io.NopCloser(strings.NewReader(body))}
@@ -79,9 +70,10 @@ func writeMistralFakeACP(t *testing.T, directory, version string, extraEnv ...st
 
 func newMistralTManager(t *testing.T, do func(*http.Request) (*http.Response, error)) *mistralACPManager {
 	t.Helper()
+	t.Setenv("PATH", t.TempDir())
 	dataDir := t.TempDir()
 	writeMistralFakeACP(t, filepath.Join(dataDir, "vibe-acp", "v"+mistralVibeVersion), mistralVibeVersion)
-	manager, err := newMistralACPManager(context.Background(), dataDir, 2<<30, mistralTUpstream{do: do})
+	manager, err := newMistralACPManager(context.Background(), filepath.Join(dataDir, "vibe-acp"), 2<<30, &mistralSvcUpstream{respond: func(_ int, r *http.Request) (*http.Response, error) { return do(r) }})
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -91,11 +83,11 @@ func newMistralTManager(t *testing.T, do func(*http.Request) (*http.Response, er
 	return manager
 }
 
-func mistralTTurn(text string, tools []acpToolDef) acpTurn {
+func mistralTTurn(text string, tools []acpToolDef) *acpTurn {
 	prompt, _ := json.Marshal(map[string]string{"type": "text", "text": text})
-	return acpTurn{
+	return &acpTurn{
 		requestID: "req-" + strings.NewReplacer(":", "_", " ", "_").Replace(text), model: "mistral-small-latest", thinking: "off",
-		prompt: []json.RawMessage{prompt}, tools: tools, card: acpModelCard{MaxContextLength: 128000},
+		prompt: []json.RawMessage{prompt}, tools: tools, card: acpModelCard{maxContextLength: 128000},
 		configHash: "cfg", prefixHash: "prefix-1",
 		account:   &Account{ID: 7, Platform: PlatformMistral, Type: AccountTypeAPIKey, Concurrency: 1},
 		targetURL: "https://api.mistral.ai/v1/chat/completions", apiKey: "account-key", headers: http.Header{},
@@ -349,9 +341,9 @@ func TestMistralACPPoolLifecycle(t *testing.T) {
 		// Physical upstream usage wins over the agent's own usage report.
 		require.Equal(t, OpenAIUsage{InputTokens: 7, OutputTokens: 3, CacheReadInputTokens: 2}, result.usage)
 		require.Len(t, result.attempts, 1)
-		require.Equal(t, http.StatusOK, result.attempts[0].StatusCode)
+		require.Equal(t, http.StatusOK, result.attempts[0].statusCode)
 		require.Equal(t, "req-1", result.requestID)
-		require.Equal(t, "mistral-small-2603", result.attempts[0].ReportedModel)
+		require.Equal(t, "mistral-small-2603", result.attempts[0].reportedModel)
 	}
 	mu.Lock()
 	require.Equal(t, "Bearer account-key", auth)
@@ -423,7 +415,7 @@ func TestMistralACPEgressFailures(t *testing.T) {
 		return reply, nil
 	})
 
-	// Real http.Client.Do rejects non-empty RequestURI left by ReverseProxy.
+	// The HTTP client requires an empty RequestURI.
 	realTurn := mistralTTurn("via client do", nil)
 	realTurn.targetURL = upstream.URL + "/v1/chat/completions"
 	var text strings.Builder
@@ -431,7 +423,7 @@ func TestMistralACPEgressFailures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Hello", text.String())
 	require.Len(t, result.attempts, 1)
-	require.Equal(t, http.StatusOK, result.attempts[0].StatusCode)
+	require.Equal(t, http.StatusOK, result.attempts[0].statusCode)
 	require.Equal(t, "req-real", result.requestID)
 
 	stallTurn := mistralTTurn("stall after done", nil)
@@ -473,8 +465,8 @@ func TestMistralACPEgressFailures(t *testing.T) {
 	result, err = manager.runTurn(context.Background(), mistralTTurn("limited", nil), mistralTCollect(&strings.Builder{}, nil))
 	require.Error(t, err)
 	require.Len(t, result.attempts, 1)
-	require.Equal(t, http.StatusTooManyRequests, result.attempts[0].StatusCode)
-	require.Contains(t, result.attempts[0].ErrorMessage, "Rate limit exceeded")
+	require.Equal(t, http.StatusTooManyRequests, result.attempts[0].statusCode)
+	require.Contains(t, result.attempts[0].classified.message, "Rate limit exceeded")
 	require.False(t, result.measured())
 
 	mu.Lock()
@@ -483,7 +475,7 @@ func TestMistralACPEgressFailures(t *testing.T) {
 	result, err = manager.runTurn(context.Background(), mistralTTurn("truncated", nil), mistralTCollect(&strings.Builder{}, nil))
 	require.ErrorIs(t, err, errACPUpstreamTruncated)
 	require.Len(t, result.attempts, 1)
-	require.Equal(t, http.StatusOK, result.attempts[0].StatusCode)
+	require.Equal(t, http.StatusOK, result.attempts[0].statusCode)
 	require.True(t, result.measured(), "usage seen before the cut stays billable")
 
 	body := []byte(`{"model":"m","tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"run_typescript"}}],"tool_choice":"auto","n":1}`)
@@ -503,15 +495,15 @@ func TestMistralACPMCPBatchAndResume(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "tool_calls", mistralACPFinishReason(result))
 	require.Len(t, calls, 2)
-	require.NotEqual(t, calls[0].ID, calls[1].ID)
+	require.NotEqual(t, calls[0].id, calls[1].id)
 
 	manager.mu.Lock()
 	parked := 0
 	var mcpToken string
-	for _, worker := range manager.pool {
+	for _, worker := range manager.workers {
 		if worker != nil && worker.state == acpWorkerParked {
 			parked++
-			if sess := worker.session.Load(); sess != nil {
+			if sess := worker.session; sess != nil {
 				mcpToken = sess.mcpToken
 			}
 		}
@@ -523,16 +515,16 @@ func TestMistralACPMCPBatchAndResume(t *testing.T) {
 	idPattern := regexp.MustCompile(`^[0-9A-Za-z]{9}$`)
 	resumeResults := make(map[string]json.RawMessage, len(calls))
 	for _, call := range calls {
-		require.Regexp(t, idPattern, call.ID)
-		require.Equal(t, "lookup", call.Name)
-		require.NotContains(t, call.ID, mcpToken[:6])
-		require.NotContains(t, mcpToken, call.ID)
-		if gjson.GetBytes(call.Arguments, "q").Int() == 1 {
-			require.JSONEq(t, `{"q":1}`, string(call.Arguments))
-			resumeResults[call.ID] = json.RawMessage(`"42"`)
+		require.Regexp(t, idPattern, call.id)
+		require.Equal(t, "lookup", call.name)
+		require.NotContains(t, call.id, mcpToken[:6])
+		require.NotContains(t, mcpToken, call.id)
+		if gjson.GetBytes(call.arguments, "q").Int() == 1 {
+			require.JSONEq(t, `{"q":1}`, string(call.arguments))
+			resumeResults[call.id] = json.RawMessage(`"42"`)
 		} else {
-			require.JSONEq(t, `{"q":2}`, string(call.Arguments))
-			resumeResults[call.ID] = json.RawMessage(`"43"`)
+			require.JSONEq(t, `{"q":2}`, string(call.arguments))
+			resumeResults[call.id] = json.RawMessage(`"43"`)
 		}
 	}
 
@@ -549,6 +541,10 @@ func TestMistralACPMCPBatchAndResume(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, resumed)
+	require.Nil(t, first.prompt)
+	require.Nil(t, second.prompt)
+	require.Nil(t, second.buildColdPrompt)
+	require.Nil(t, second.resumeResults)
 	require.Equal(t, "tool result 42,43", text.String())
 	require.Equal(t, "stop", mistralACPFinishReason(result))
 
@@ -582,6 +578,7 @@ func TestMistralACPProvisionerAndGLIBC(t *testing.T) {
 	require.True(t, acpNeedsPrivateGLIBC(errors.New("error while loading shared libraries: libz.so.1"), ""))
 	require.False(t, acpNeedsPrivateGLIBC(fmt.Errorf("start: %w", os.ErrPermission), ""))
 
+	t.Setenv("PATH", t.TempDir())
 	root := t.TempDir()
 	writeMistralFakeACP(t, filepath.Join(root, "v"+mistralVibeVersion), "3.1.0")
 	_, err := ensureACPRuntime(context.Background(), root)
@@ -607,19 +604,21 @@ func TestMistralACPProvisionerAndGLIBC(t *testing.T) {
 		return file
 	}
 	good := archive(&tar.Header{Name: "vibe-acp", Typeflag: tar.TypeReg, Mode: 0755, Size: 4}, &tar.Header{Name: "_internal/lib.so", Typeflag: tar.TypeSymlink, Linkname: "../vibe-acp"})
-	require.NoError(t, extractACPRuntime(good, 0, t.TempDir(), false))
+	require.NoError(t, extractACPRuntime(good, 0, t.TempDir(), false, nil))
 	for _, bad := range []*tar.Header{
 		{Name: "../escape", Typeflag: tar.TypeReg, Mode: 0644, Size: 1},
 		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "../../etc/passwd"},
 		{Name: "fifo", Typeflag: tar.TypeFifo},
+		{Name: "duplicate", Typeflag: tar.TypeLink, Linkname: "vibe-acp"},
 	} {
-		require.Error(t, extractACPRuntime(archive(bad), 0, t.TempDir(), false), bad.Name)
+		require.Error(t, extractACPRuntime(archive(bad), 0, t.TempDir(), false, nil), bad.Name)
 	}
 
-	spec := acpArchSpecs["amd64"]
+	const multiarch = "x86_64-linux-gnu"
 	deb := func(entries ...*tar.Header) io.Reader {
 		var data bytes.Buffer
-		compressed := gzip.NewWriter(&data)
+		compressed, err := zstd.NewWriter(&data)
+		require.NoError(t, err)
 		writer := tar.NewWriter(compressed)
 		for _, header := range entries {
 			require.NoError(t, writer.WriteHeader(header))
@@ -636,7 +635,7 @@ func TestMistralACPProvisionerAndGLIBC(t *testing.T) {
 			}
 			return fmt.Sprintf("%-16s%-12s%-6s%-6s%-8s%-10d`\n", name, "0", "0", "0", "644", len(body)) + string(body) + padding
 		}
-		return strings.NewReader("!<arch>\n" + member("debian-binary", []byte("2.0\n")) + member("data.tar.gz", data.Bytes()))
+		return strings.NewReader("!<arch>\n" + member("debian-binary", []byte("2.0\n")) + member("data.tar.zst", data.Bytes()))
 	}
 	libraries := t.TempDir()
 	libraryRoot, err := os.OpenRoot(libraries)
@@ -648,7 +647,7 @@ func TestMistralACPProvisionerAndGLIBC(t *testing.T) {
 		&tar.Header{Name: "./usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", Typeflag: tar.TypeReg, Mode: 0755, Size: 8},
 		&tar.Header{Name: "./lib/x86_64-linux-gnu/libz.so.1", Typeflag: tar.TypeSymlink, Linkname: "/usr/lib/x86_64-linux-gnu/libc.so.6"},
 		&tar.Header{Name: "./usr/share/doc/readme", Typeflag: tar.TypeReg, Mode: 0644, Size: 3},
-	), libraryRoot, spec, &expanded))
+	), libraryRoot, multiarch, &expanded))
 	require.Equal(t, int64(16), expanded)
 	for _, name := range []string{"libc.so.6", "ld-linux-x86-64.so.2", "libz.so.1"} {
 		_, err := os.Lstat(filepath.Join(libraries, name))
@@ -662,15 +661,13 @@ func TestMistralACPProvisionerAndGLIBC(t *testing.T) {
 	defer escapeRoot.Close()
 	require.ErrorContains(t, extractACPGLIBC(deb(
 		&tar.Header{Name: "./usr/lib/x86_64-linux-gnu/libbad.so", Typeflag: tar.TypeSymlink, Linkname: "../../../../etc/shadow.so"},
-	), escapeRoot, spec, new(int64)), "escapes")
+	), escapeRoot, multiarch, new(int64)), "escapes")
 }
 
-// acpBarrierCtx observes select wait entry and context Err rechecks without
-// requiring any production test hooks.
+// acpBarrierCtx signals when the caller enters a wait.
 type acpBarrierCtx struct {
 	context.Context
 	onDone func()
-	onErr  func()
 }
 
 func (c acpBarrierCtx) Done() <-chan struct{} {
@@ -680,33 +677,10 @@ func (c acpBarrierCtx) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-func (c acpBarrierCtx) Err() error {
-	if c.onErr != nil {
-		c.onErr()
-	}
-	return c.Context.Err()
-}
+type acpIOFunc func([]byte) (int, error)
 
-// acpErrReader returns its remaining data together with err on every read.
-type acpErrReader struct {
-	data []byte
-	err  error
-}
-
-func (r *acpErrReader) Read(p []byte) (int, error) {
-	n := copy(p, r.data)
-	r.data = r.data[n:]
-	return n, r.err
-}
-
-type acpPartialWriter struct {
-	n   int
-	err error
-}
-
-func (w *acpPartialWriter) Write(_ []byte) (int, error) {
-	return w.n, w.err
-}
+func (f acpIOFunc) Read(p []byte) (int, error)  { return f(p) }
+func (f acpIOFunc) Write(p []byte) (int, error) { return f(p) }
 
 // recvACP receives one value from ch and fails the test after 30 seconds.
 func recvACP[T any](t *testing.T, ch chan T, what string) T {
@@ -721,8 +695,7 @@ func recvACP[T any](t *testing.T, ch chan T, what string) T {
 	}
 }
 
-// newACPTestConfig returns a config with a fresh data directory. Its cleanup
-// cancels and joins any job for the root before earlier cleanups run.
+// Set PATH before newACPTestConfig so cleanup stops the job before it restores PATH.
 func newACPTestConfig(t *testing.T) (*config.Config, string) {
 	t.Helper()
 	cfg := &config.Config{Plugins: config.PluginConfig{DataDir: t.TempDir()}}
@@ -780,13 +753,16 @@ func countACPRuns(t *testing.T, countFile string) int {
 
 func expectedACPReleasePath(t *testing.T) string {
 	t.Helper()
-	spec, ok := acpCurrentSpec()
-	require.True(t, ok)
+	require.True(t, acpSupported())
+	arch := "x86_64"
+	if runtime.GOARCH == "arm64" {
+		arch = "aarch64"
+	}
 	ext := ".tar.gz"
 	if runtime.GOOS == "windows" {
 		ext = ".zip"
 	}
-	return "/" + acpVersionDir + "/vibe-acp-" + runtime.GOOS + "-" + spec.releaseArch + "-" + mistralVibeVersion + ext
+	return "/" + acpVersionDir + "/vibe-acp-" + runtime.GOOS + "-" + arch + "-" + mistralVibeVersion + ext
 }
 
 // replaceSameMetaACP atomically replaces target with a different file having
@@ -877,8 +853,8 @@ func waitACPInstallStatus(t *testing.T, cfg *config.Config, limit time.Duration)
 	t.Helper()
 	deadline := time.Now().Add(limit)
 	for time.Now().Before(deadline) {
-		status := GetMistralACPInstallStatus(context.Background(), cfg)
-		if status.Status != acpStatusDownloading && status.Status != acpStatusExtracting && status.Status != acpStatusInstallingGLIBC && status.Status != acpStatusVerifying {
+		status := GetMistralACPInstallStatus(cfg)
+		if status.Status != "downloading" && status.Status != "extracting" && status.Status != "installing_glibc" && status.Status != "verifying" {
 			return status
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -888,79 +864,57 @@ func waitACPInstallStatus(t *testing.T, cfg *config.Config, limit time.Duration)
 }
 
 func TestMistralACPInstallStatusMarkerAndDeletion(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	cfg, root := newACPTestConfig(t)
-	require.Equal(t, acpStatusNotInstalled, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
 
-	// An unmarked valid binary returns verifying without blocking, then marks disk.
-	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), mistralVibeVersion)
-	first := GetMistralACPInstallStatus(context.Background(), cfg)
-	require.Equal(t, acpStatusVerifying, first.Status)
+	// GET must not run the unverified binary.
+	count := filepath.Join(t.TempDir(), "runs")
+	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), mistralVibeVersion, "SUB2API_FAKE_COUNT="+acpShellQuote(count))
+	for range 3 {
+		require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
+	}
+	require.NoFileExists(t, count)
+	require.NoFileExists(t, filepath.Join(root, acpVersionDir, ".acp-verified"))
+	first := StartMistralACPInstall(cfg)
+	require.Equal(t, "verifying", first.Status)
 	status := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusReady, status.Status)
+	require.Equal(t, "ready", status.Status)
 	require.Equal(t, 100, status.Progress)
-	raw, err := os.ReadFile(filepath.Join(root, acpVersionDir, acpVerifiedMarker))
+	raw, err := os.ReadFile(filepath.Join(root, acpVersionDir, ".acp-verified"))
 	require.NoError(t, err)
-	require.Equal(t, acpMarkerNative, string(raw))
+	require.Equal(t, "native\n", string(raw))
 
 	// A marked binary reports ready from disk without spawning a subprocess.
 	started := time.Now()
-	require.Equal(t, acpStatusReady, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "ready", GetMistralACPInstallStatus(cfg).Status)
 	require.Less(t, time.Since(started), 5*time.Second)
 
 	// Existing private-glibc marker requires a non-directory loader file and recovers when removed.
-	spec, ok := acpCurrentSpec()
-	require.True(t, ok)
-	loader := acpGLIBCLoader(root, spec)
+	loader := acpGLIBCLoader(root)
 	require.NoError(t, os.MkdirAll(filepath.Dir(loader), 0700))
 	require.NoError(t, os.WriteFile(loader, []byte("#!/bin/sh\n"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(root, acpVersionDir, acpVerifiedMarker), []byte(acpMarkerPrivateGLIBC), 0600))
-	cmd, verified := acpVerifiedCommand(root)
+	require.NoError(t, os.WriteFile(filepath.Join(root, acpVersionDir, ".acp-verified"), []byte("private-glibc\n"), 0600))
+	cmd, verified, err := probeManagedACP(root)
+	require.NoError(t, err)
 	require.True(t, verified)
 	require.Equal(t, loader, cmd.loader)
-	require.Equal(t, acpStatusReady, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "ready", GetMistralACPInstallStatus(cfg).Status)
 
 	// A directory at the loader path is rejected by marker verification.
 	require.NoError(t, os.Remove(loader))
 	require.NoError(t, os.Mkdir(loader, 0700))
-	_, verified = acpVerifiedCommand(root)
+	_, verified, err = probeManagedACP(root)
+	require.NoError(t, err)
 	require.False(t, verified)
 	require.NoError(t, os.Remove(loader))
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-	require.Equal(t, acpStatusReady, waitACPInstallStatus(t, cfg, 30*time.Second).Status)
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
+	require.Equal(t, "ready", waitACPInstallStatus(t, cfg, 30*time.Second).Status)
 
 	// Deleting the binary flips status back to not_installed immediately.
 	require.NoError(t, os.Remove(acpManagedBinary(root)))
-	require.Equal(t, acpStatusNotInstalled, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-}
-
-func TestMistralACPInstallStatusMemoizesAndDetectsReplacement(t *testing.T) {
-	cfg, root := newACPTestConfig(t)
-	countFile := filepath.Join(t.TempDir(), "invocations")
-	target := writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), "0.0.1", "SUB2API_FAKE_COUNT="+acpShellQuote(countFile))
-
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-	status := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusFailed, status.Status)
-	require.Contains(t, status.Error, "version mismatch")
-	require.NotContains(t, status.Error, root)
-
-	// Repeated status checks reuse the memoized failure without re-running --version.
-	for range 3 {
-		again := GetMistralACPInstallStatus(context.Background(), cfg)
-		require.Equal(t, acpStatusFailed, again.Status)
-		require.Contains(t, again.Error, "version mismatch")
-	}
-	require.Equal(t, 1, countACPRuns(t, countFile))
-
-	// Replacing the binary with a different file of identical size and mtime triggers a new probe.
-	origContent, err := os.ReadFile(target)
-	require.NoError(t, err)
-	replaceSameMetaACP(t, target, strings.Replace(string(origContent), "0.0.1", mistralVibeVersion, 1))
-
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-	recovered := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusReady, recovered.Status)
-	require.Equal(t, 2, countACPRuns(t, countFile))
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
 }
 
 func TestMistralACPMarkerWriteFailureStopsReprobe(t *testing.T) {
@@ -969,31 +923,32 @@ func TestMistralACPMarkerWriteFailureStopsReprobe(t *testing.T) {
 	cfg, root := newACPTestConfig(t)
 	countFile := filepath.Join(t.TempDir(), "invocations")
 	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), mistralVibeVersion, "SUB2API_FAKE_COUNT="+acpShellQuote(countFile))
-	marker := filepath.Join(root, acpVersionDir, acpVerifiedMarker)
+	marker := filepath.Join(root, acpVersionDir, ".acp-verified")
 	require.NoError(t, os.Mkdir(marker, 0700))
 
-	// A blocked marker keeps the failed file identity, so polls never respawn the agent.
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	// GET reports the admin error without a second smoke test.
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
 	failed := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusFailed, failed.Status)
+	require.Equal(t, "failed", failed.Status)
 	require.NotEmpty(t, failed.Error)
 	require.NotContains(t, failed.Error, root)
 	for range 3 {
-		require.Equal(t, acpStatusFailed, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+		require.Equal(t, "failed", GetMistralACPInstallStatus(cfg).Status)
 	}
 	require.Equal(t, 1, countACPRuns(t, countFile))
 
 	// An explicit retry after the obstruction clears marks the same binary ready.
 	require.NoError(t, os.Remove(marker))
-	require.Equal(t, acpStatusVerifying, StartMistralACPInstall(cfg).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
 	ready := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusReady, ready.Status)
-	require.Equal(t, "managed", ready.Source)
+	require.Equal(t, "ready", ready.Status)
+
 	require.Equal(t, 2, countACPRuns(t, countFile))
 	require.Zero(t, requests.Load())
 }
 
 func TestMistralACPAdminInstallReplacesBrokenBinary(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	requests := serveFakeACPRelease(t, mistralVibeVersion)
 	cfg, root := newACPTestConfig(t)
 	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), "0.0.1")
@@ -1005,13 +960,13 @@ func TestMistralACPAdminInstallReplacesBrokenBinary(t *testing.T) {
 
 	// Admin install starts in verifying when a managed binary already exists on disk.
 	status := StartMistralACPInstall(cfg)
-	require.Equal(t, acpStatusVerifying, status.Status)
+	require.Equal(t, "verifying", status.Status)
 	final := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusReady, final.Status)
+	require.Equal(t, "ready", final.Status)
 	require.Equal(t, int32(1), requests.Load())
-	raw, err := os.ReadFile(filepath.Join(root, acpVersionDir, acpVerifiedMarker))
+	raw, err := os.ReadFile(filepath.Join(root, acpVersionDir, ".acp-verified"))
 	require.NoError(t, err)
-	require.Equal(t, acpMarkerNative, string(raw))
+	require.Equal(t, "native\n", string(raw))
 
 	command, err := ensureACPRuntime(context.Background(), root)
 	require.NoError(t, err)
@@ -1021,27 +976,28 @@ func TestMistralACPAdminInstallReplacesBrokenBinary(t *testing.T) {
 	cfg2, root2 := newACPTestConfig(t)
 	env, waitStarted, release := newACPHold(t)
 	writeMistralFakeACP(t, filepath.Join(root2, acpVersionDir), mistralVibeVersion, env...)
-	require.Equal(t, acpStatusVerifying, StartMistralACPInstall(cfg2).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg2).Status)
 	waitStarted()
-	mid := GetMistralACPInstallStatus(context.Background(), cfg2)
-	require.Equal(t, acpStatusVerifying, mid.Status)
+	mid := GetMistralACPInstallStatus(cfg2)
+	require.Equal(t, "verifying", mid.Status)
 	require.Equal(t, 92, mid.Progress)
-	require.Equal(t, "managed", mid.Source)
+
 	release()
-	require.Equal(t, acpStatusReady, waitACPInstallStatus(t, cfg2, 30*time.Second).Status)
+	require.Equal(t, "ready", waitACPInstallStatus(t, cfg2, 30*time.Second).Status)
 }
 
 func TestMistralACPRequestTimeFallbackDownloads(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	requests := serveFakeACPRelease(t, mistralVibeVersion)
 	cfg, root := newACPTestConfig(t)
-	require.Equal(t, acpStatusNotInstalled, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
 	command, err := ensureACPRuntime(context.Background(), root)
 	require.NoError(t, err)
 	require.Equal(t, acpManagedBinary(root), command.executable)
 	require.Equal(t, int32(1), requests.Load())
-	require.Equal(t, acpStatusReady, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "ready", GetMistralACPInstallStatus(cfg).Status)
 	require.NoError(t, os.Remove(acpManagedBinary(root)))
-	require.Equal(t, acpStatusNotInstalled, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
 }
 
 func TestMistralACPConcurrencyRelativeDataDirAndCancel(t *testing.T) {
@@ -1068,16 +1024,16 @@ func TestMistralACPConcurrencyRelativeDataDirAndCancel(t *testing.T) {
 	root := mistralACPRootDir(cfg)
 	t.Cleanup(func() { cancelACPTestJobs(root) })
 	require.True(t, filepath.IsAbs(root), "root must be absolute: %s", root)
-	managerRoot, err := filepath.Abs(filepath.Join(mistralDataDir(cfg), "vibe-acp"))
+	managerRoot, err := filepath.Abs(filepath.Join("subdata", "vibe-acp"))
 	require.NoError(t, err)
 	require.Equal(t, managerRoot, root, "admin and request-time paths must share one key")
 
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg).Status)
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg).Status)
 	recvACP(t, entered, "release download request")
 
 	// Concurrent admin calls and request-time ensure share the single job.
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg).Status)
-	require.Equal(t, acpStatusDownloading, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg).Status)
+	require.Equal(t, "downloading", GetMistralACPInstallStatus(cfg).Status)
 
 	joined := make(chan struct{}, 1)
 	waiterErr := make(chan error, 1)
@@ -1102,186 +1058,30 @@ func TestMistralACPConcurrencyRelativeDataDirAndCancel(t *testing.T) {
 	require.Equal(t, int32(1), requests.Load())
 }
 
-func TestMistralACPProbeUpgradeAndDelayedWaiter(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-
-	// Part 1: blocking local probe upgrades on POST to full download on one channel.
-	requests := serveFakeACPRelease(t, mistralVibeVersion)
-	cfg, root := newACPTestConfig(t)
-	env, waitStarted, release := newACPHold(t)
-	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), "0.0.1", env...)
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-	waitStarted()
-	require.Equal(t, acpStatusVerifying, StartMistralACPInstall(cfg).Status)
-	release()
-	require.Equal(t, acpStatusReady, waitACPInstallStatus(t, cfg, 30*time.Second).Status)
-	require.Equal(t, int32(1), requests.Load())
-
-	// Part 2: a waiter held before its select keeps the 503 of its upgraded job after a later 404 install.
-	var callNum atomic.Int32
-	requests2 := serveACPRelease(t, func(w http.ResponseWriter, _ *http.Request) {
-		if callNum.Add(1) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	})
-	cfg2, root2 := newACPTestConfig(t)
-	env2, waitStarted2, release2 := newACPHold(t)
-	writeMistralFakeACP(t, filepath.Join(root2, acpVersionDir), "0.0.1", env2...)
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg2).Status)
-	waitStarted2()
-
-	hold := make(chan struct{})
-	releaseHold := sync.OnceFunc(func() { close(hold) })
-	t.Cleanup(releaseHold)
-	var doneCalls atomic.Int32
-	joined := make(chan struct{}, 1)
-	waiterErr := make(chan error, 1)
-	go func() {
-		barrier := acpBarrierCtx{Context: context.Background(), onDone: func() {
-			if doneCalls.Add(1) == 1 {
-				joined <- struct{}{}
-				<-hold
-			}
-		}}
-		_, err := ensureACPRuntime(barrier, root2)
-		waiterErr <- err
-	}()
-	recvACP(t, joined, "waiter join")
-	require.Equal(t, acpStatusVerifying, StartMistralACPInstall(cfg2).Status)
-	release2()
-
-	firstFinal := waitACPInstallStatus(t, cfg2, 30*time.Second)
-	require.Equal(t, acpStatusFailed, firstFinal.Status)
-	require.Contains(t, firstFinal.Error, "503")
-
-	// A second explicit install finishes with 404 while the waiter is still held.
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg2).Status)
-	secondFinal := waitACPInstallStatus(t, cfg2, 30*time.Second)
-	require.Equal(t, acpStatusFailed, secondFinal.Status)
-	require.Contains(t, secondFinal.Error, "404")
-	select {
-	case err := <-waiterErr:
-		t.Fatalf("waiter returned before its hold was released: %v", err)
-	default:
-	}
-
-	releaseHold()
-	err := recvACP(t, waiterErr, "held waiter result")
-	require.ErrorContains(t, err, "503")
-	require.NotContains(t, err.Error(), "404")
-	require.Equal(t, int32(2), requests2.Load())
-}
-
-func TestMistralACPUnupgradedProbeReuseAndFallthrough(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-
-	// Part 1: failed un-upgraded probe followed by fast 503 POST before waiter resumes reuses 503.
-	requests := serveACPRelease(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	cfg, root := newACPTestConfig(t)
-	env, waitStarted, release := newACPHold(t)
-	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), "0.0.1", env...)
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-	waitStarted()
-
-	joined := make(chan struct{}, 1)
-	resumed := make(chan struct{}, 1)
-	allowResume := make(chan struct{})
-	releaseResume := sync.OnceFunc(func() { close(allowResume) })
-	t.Cleanup(releaseResume)
-	var errChecks atomic.Int32
-	waiterErr := make(chan error, 1)
-	go func() {
-		barrier := acpBarrierCtx{
-			Context: context.Background(),
-			onDone: func() {
-				select {
-				case joined <- struct{}{}:
-				default:
-				}
-			},
-			onErr: func() {
-				if errChecks.Add(1) == 2 {
-					resumed <- struct{}{}
-					<-allowResume
-				}
-			},
-		}
-		_, err := ensureACPRuntime(barrier, root)
-		waiterErr <- err
-	}()
-	recvACP(t, joined, "waiter join")
-	require.NoError(t, os.Remove(acpManagedBinary(root)))
-	release()
-	recvACP(t, resumed, "waiter recheck after un-upgraded probe")
-
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg).Status)
-	postFinal := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusFailed, postFinal.Status)
-	require.Contains(t, postFinal.Error, "503")
-	releaseResume()
-
-	require.ErrorContains(t, recvACP(t, waiterErr, "waiter result"), "503")
-	require.Equal(t, int32(1), requests.Load())
-
-	// Part 2: real ensureACPRuntime joining a held failing probe falls through to inline install.
-	requests2 := serveFakeACPRelease(t, mistralVibeVersion)
-	cfg2, root2 := newACPTestConfig(t)
-	env2, waitStarted2, release2 := newACPHold(t)
-	writeMistralFakeACP(t, filepath.Join(root2, acpVersionDir), "0.0.1", env2...)
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg2).Status)
-	waitStarted2()
-
-	joined2 := make(chan struct{}, 1)
-	commands := make(chan acpCommand, 1)
-	errs := make(chan error, 1)
-	go func() {
-		barrier := acpBarrierCtx{Context: context.Background(), onDone: func() {
-			select {
-			case joined2 <- struct{}{}:
-			default:
-			}
-		}}
-		cmd, runErr := ensureACPRuntime(barrier, root2)
-		commands <- cmd
-		errs <- runErr
-	}()
-	recvACP(t, joined2, "join of held probe")
-	require.NoError(t, os.Remove(acpManagedBinary(root2)))
-	release2()
-	require.Equal(t, acpManagedBinary(root2), recvACP(t, commands, "inline install command").executable)
-	require.NoError(t, recvACP(t, errs, "inline install result"))
-	require.Equal(t, int32(1), requests2.Load())
-}
-
 func TestMistralACPReplacementGuardsAndRemoteSource(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
-	// Fix 1a: binary replaced during smoke is never marked verified and is re-probed.
+	// A replacement during smoke must not receive the old verification marker.
 	cfg, root := newACPTestConfig(t)
 	env, waitStarted, release := newACPHold(t)
 	target := writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), mistralVibeVersion, env...)
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
 	waitStarted()
 	origBytes, err := os.ReadFile(target)
 	require.NoError(t, err)
 	replaceSameMetaACP(t, target, strings.Replace(string(origBytes), mistralVibeVersion, "0.0.1", 1))
 	release()
 
-	// Polling must not report ready from the old binary; it probes the replacement.
 	settled := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusFailed, settled.Status)
-	require.Contains(t, settled.Error, "version mismatch")
-	_, markerErr := os.Stat(filepath.Join(root, acpVersionDir, acpVerifiedMarker))
+	require.Equal(t, "failed", settled.Status)
+	require.Contains(t, settled.Error, "changed during verification")
+	_, markerErr := os.Stat(filepath.Join(root, acpVersionDir, ".acp-verified"))
 	require.ErrorIs(t, markerErr, os.ErrNotExist)
 	rawReplaced, err := os.ReadFile(target)
 	require.NoError(t, err)
 	require.Contains(t, string(rawReplaced), "0.0.1")
 
-	// Fix 1b: binary placed on disk during a failed download is not deleted and becomes ready.
+	// A failed download must not delete a binary that another process put on disk.
 	dlEntered := make(chan struct{}, 2)
 	dlRelease := make(chan struct{})
 	releaseDownload := sync.OnceFunc(func() { close(dlRelease) })
@@ -1298,17 +1098,18 @@ func TestMistralACPReplacementGuardsAndRemoteSource(t *testing.T) {
 	})
 	t.Cleanup(releaseDownload)
 	cfg2, root2 := newACPTestConfig(t)
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg2).Status)
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg2).Status)
 	recvACP(t, dlEntered, "release download request")
 	writeMistralFakeACP(t, filepath.Join(root2, acpVersionDir), mistralVibeVersion)
 	releaseDownload()
-	// Failed unpromoted download leaves the placed binary intact so polling verifies it.
+	require.Equal(t, "failed", waitACPInstallStatus(t, cfg2, 30*time.Second).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg2).Status)
 	placedFinal := waitACPInstallStatus(t, cfg2, 30*time.Second)
-	require.Equal(t, acpStatusReady, placedFinal.Status)
+	require.Equal(t, "ready", placedFinal.Status)
 	_, statErr := os.Stat(acpManagedBinary(root2))
 	require.NoError(t, statErr, "failed unpromoted download must leave placed binary intact")
 
-	// Fix 2: local request failure clears on deletion, while GitHub retry failures overwrite cleanly.
+	// Only admin jobs publish failures. A new admin error replaces the previous error.
 	var retryCall atomic.Int32
 	serveACPRelease(t, func(w http.ResponseWriter, _ *http.Request) {
 		if retryCall.Add(1) == 1 {
@@ -1321,23 +1122,22 @@ func TestMistralACPReplacementGuardsAndRemoteSource(t *testing.T) {
 	writeMistralFakeACP(t, filepath.Join(root3, acpVersionDir), "0.0.1")
 	_, err = ensureACPRuntime(context.Background(), root3)
 	require.ErrorContains(t, err, "version mismatch")
-	localFail := GetMistralACPInstallStatus(context.Background(), cfg3)
-	require.Equal(t, acpStatusFailed, localFail.Status)
-	require.Empty(t, localFail.Source)
+	localFail := GetMistralACPInstallStatus(cfg3)
+	require.Equal(t, "not_installed", localFail.Status)
 	require.NoError(t, os.Remove(acpManagedBinary(root3)))
-	require.Equal(t, acpStatusNotInstalled, GetMistralACPInstallStatus(context.Background(), cfg3).Status)
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg3).Status)
 
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg3).Status)
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg3).Status)
 	fail503 := waitACPInstallStatus(t, cfg3, 30*time.Second)
-	require.Equal(t, acpStatusFailed, fail503.Status)
-	require.Equal(t, "github", fail503.Source)
-	require.Contains(t, fail503.Error, "503")
-	require.Equal(t, acpStatusFailed, GetMistralACPInstallStatus(context.Background(), cfg3).Status)
+	require.Equal(t, "failed", fail503.Status)
 
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg3).Status)
+	require.Contains(t, fail503.Error, "503")
+	require.Equal(t, "failed", GetMistralACPInstallStatus(cfg3).Status)
+
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg3).Status)
 	fail502 := waitACPInstallStatus(t, cfg3, 30*time.Second)
-	require.Equal(t, acpStatusFailed, fail502.Status)
-	require.Equal(t, "github", fail502.Source)
+	require.Equal(t, "failed", fail502.Status)
+
 	require.Contains(t, fail502.Error, "502")
 	require.Equal(t, int32(2), retryCall.Load())
 }
@@ -1352,14 +1152,14 @@ func TestMistralACPFreshInstallOwnershipAndLocalFailure(t *testing.T) {
 	// A promoted release that fails smoke removes only its own directory.
 	payload.Store(buildFakeACPArchive(t, "0.0.1"))
 	cfg, root := newACPTestConfig(t)
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg).Status)
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg).Status)
 	failed := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusFailed, failed.Status)
-	require.Equal(t, "github", failed.Source)
+	require.Equal(t, "failed", failed.Status)
+
 	require.Contains(t, failed.Error, "version mismatch")
 	_, err := os.Stat(filepath.Join(root, acpVersionDir))
 	require.ErrorIs(t, err, os.ErrNotExist)
-	require.Equal(t, acpStatusFailed, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "failed", GetMistralACPInstallStatus(cfg).Status)
 
 	// A release without its executable is rejected before promotion and keeps another directory.
 	payload.Store(buildACPArchive(t, "README", "no binary\n"))
@@ -1367,10 +1167,10 @@ func TestMistralACPFreshInstallOwnershipAndLocalFailure(t *testing.T) {
 	sentinel := filepath.Join(root2, acpVersionDir, "keep.txt")
 	require.NoError(t, os.MkdirAll(filepath.Dir(sentinel), 0700))
 	require.NoError(t, os.WriteFile(sentinel, []byte("keep"), 0600))
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg2).Status)
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg2).Status)
 	missing := waitACPInstallStatus(t, cfg2, 30*time.Second)
-	require.Equal(t, acpStatusFailed, missing.Status)
-	require.Equal(t, "github", missing.Source)
+	require.Equal(t, "failed", missing.Status)
+
 	require.Contains(t, missing.Error, "missing executable")
 	require.FileExists(t, sentinel)
 
@@ -1378,7 +1178,7 @@ func TestMistralACPFreshInstallOwnershipAndLocalFailure(t *testing.T) {
 	env, waitStarted, release := newACPHold(t)
 	payload.Store(buildFakeACPArchive(t, "0.0.1", env...))
 	cfg3, root3 := newACPTestConfig(t)
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg3).Status)
+	require.Equal(t, "downloading", StartMistralACPInstall(cfg3).Status)
 	waitStarted()
 	versionDir := filepath.Join(root3, acpVersionDir)
 	require.NoError(t, os.Rename(versionDir, versionDir+"-moved"))
@@ -1387,7 +1187,7 @@ func TestMistralACPFreshInstallOwnershipAndLocalFailure(t *testing.T) {
 	require.NoError(t, os.WriteFile(replacement, []byte("keep"), 0600))
 	release()
 	replaced := waitACPInstallStatus(t, cfg3, 30*time.Second)
-	require.Equal(t, acpStatusFailed, replaced.Status)
+	require.Equal(t, "failed", replaced.Status)
 	require.Contains(t, replaced.Error, "version mismatch")
 	require.FileExists(t, replacement)
 	require.Equal(t, int32(3), requests.Load())
@@ -1401,9 +1201,10 @@ func TestMistralACPFreshInstallOwnershipAndLocalFailure(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(root4, 0700) })
 		_, err = ensureACPRuntime(context.Background(), root4)
 		require.ErrorIs(t, err, os.ErrPermission)
-		require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg4).Status)
+		require.Equal(t, "downloading", StartMistralACPInstall(cfg4).Status)
 		local := waitACPInstallStatus(t, cfg4, 30*time.Second)
-		require.NotEqual(t, "github", local.Source)
+		require.Equal(t, "failed", local.Status)
+		require.NotContains(t, local.Error, root4)
 		require.Equal(t, int32(3), requests.Load())
 	}
 }
@@ -1412,6 +1213,7 @@ func TestMistralACPInstallKeepsStatError(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a file in place of the version directory reports ErrNotExist on Windows")
 	}
+	t.Setenv("PATH", t.TempDir())
 	requests := serveACPRelease(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	})
@@ -1420,9 +1222,9 @@ func TestMistralACPInstallKeepsStatError(t *testing.T) {
 	blocker := filepath.Join(root, acpVersionDir)
 	require.NoError(t, os.WriteFile(blocker, []byte("blocked"), 0600))
 
-	status := GetMistralACPInstallStatus(context.Background(), cfg)
-	require.Equal(t, acpStatusFailed, status.Status)
-	require.Empty(t, status.Source)
+	status := GetMistralACPInstallStatus(cfg)
+	require.Equal(t, "failed", status.Status)
+
 	require.NotContains(t, status.Error, root)
 
 	_, err := ensureACPRuntime(context.Background(), root)
@@ -1430,24 +1232,25 @@ func TestMistralACPInstallKeepsStatError(t *testing.T) {
 	require.Zero(t, requests.Load(), "a blocked path must not start a download")
 
 	require.NoError(t, os.Remove(blocker))
-	require.Equal(t, acpStatusNotInstalled, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
 }
 
 func TestMistralACPProbeCancelAndCancelDuringSmoke(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the blocking smoke tests use a shell script")
 	}
+	t.Setenv("PATH", t.TempDir())
 	requests := serveFakeACPRelease(t, mistralVibeVersion)
 
-	// Canceling a local probe stops its agent and drops any pending admin upgrade.
+	// Cancellation must stop the child and keep the original binary.
 	cfg, root := newACPTestConfig(t)
 	env, waitStarted, _ := newACPHold(t)
 	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), "0.0.1", env...)
-	require.Equal(t, acpStatusVerifying, GetMistralACPInstallStatus(context.Background(), cfg).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
 	pid := waitStarted()
-	require.Equal(t, acpStatusVerifying, StartMistralACPInstall(cfg).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
 	acpInstallMu.Lock()
-	probe := acpInstallStates[root]
+	probe := acpActiveJobs[root]
 	acpInstallMu.Unlock()
 	require.NotNil(t, probe)
 
@@ -1457,8 +1260,8 @@ func TestMistralACPProbeCancelAndCancelDuringSmoke(t *testing.T) {
 	recvACP(t, probe.done, "probe completion")
 	require.ErrorIs(t, probe.err, context.Canceled)
 	requireACPAgentExited(t, pid)
-	time.Sleep(150 * time.Millisecond)
-	require.Zero(t, requests.Load(), "cancel must drop pending upgrade without downloading")
+	require.Zero(t, requests.Load())
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
 	raw, err := os.ReadFile(acpManagedBinary(root))
 	require.NoError(t, err)
 	require.Contains(t, string(raw), "0.0.1")
@@ -1467,7 +1270,7 @@ func TestMistralACPProbeCancelAndCancelDuringSmoke(t *testing.T) {
 	cfg2, root2 := newACPTestConfig(t)
 	env2, waitStarted2, _ := newACPHold(t)
 	writeMistralFakeACP(t, filepath.Join(root2, acpVersionDir), "0.0.1", env2...)
-	require.Equal(t, acpStatusVerifying, StartMistralACPInstall(cfg2).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg2).Status)
 	pid2 := waitStarted2()
 	joined := make(chan struct{}, 1)
 	waiterErr := make(chan error, 1)
@@ -1493,38 +1296,91 @@ func TestMistralACPProbeCancelAndCancelDuringSmoke(t *testing.T) {
 	require.Zero(t, requests.Load())
 }
 
-func TestMistralACPPathFallbackReuseAndRewrite(t *testing.T) {
-	requests := serveACPRelease(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	fallbackDir := t.TempDir()
-	pathBin := writeMistralFakeACP(t, fallbackDir, mistralVibeVersion)
-	t.Setenv("PATH", fallbackDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	cfg, _ := newACPTestConfig(t)
-
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg).Status)
-	status := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusReady, status.Status)
-	require.Equal(t, "path", status.Source)
-	require.Equal(t, 100, status.Progress)
-	require.Equal(t, int32(1), requests.Load())
-
-	// Repeated GET and POST reuse the verified PATH binary without redownloading.
-	require.Equal(t, acpStatusReady, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-	again := StartMistralACPInstall(cfg)
-	require.Equal(t, acpStatusReady, again.Status)
-	require.Equal(t, "path", again.Source)
-	require.Equal(t, int32(1), requests.Load())
-
-	// Rewriting the PATH binary invalidates cached PATH readiness on GET and POST.
-	origBytes, err := os.ReadFile(pathBin)
+func TestMistralACPPathFirst(t *testing.T) {
+	pathDir := t.TempDir()
+	t.Setenv("PATH", pathDir)
+	requests := serveACPRelease(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) })
+	cfg, root := newACPTestConfig(t)
+	count := filepath.Join(pathDir, "runs")
+	bin := writeMistralFakeACP(t, pathDir, mistralVibeVersion, "SUB2API_FAKE_COUNT="+acpShellQuote(count))
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
+	require.NoFileExists(t, count)
+	require.Equal(t, MistralACPInstallStatus{Status: "verifying"}, StartMistralACPInstall(cfg))
+	require.Equal(t, MistralACPInstallStatus{Status: "ready", Progress: 100}, waitACPInstallStatus(t, cfg, 30*time.Second))
+	require.Equal(t, "ready", StartMistralACPInstall(cfg).Status)
+	cmd, err := ensureACPRuntime(context.Background(), root)
 	require.NoError(t, err)
-	replaceSameMetaACP(t, pathBin, strings.Replace(string(origBytes), mistralVibeVersion, "0.0.1", 1))
-	require.Equal(t, acpStatusNotInstalled, GetMistralACPInstallStatus(context.Background(), cfg).Status)
-	require.Equal(t, acpStatusDownloading, StartMistralACPInstall(cfg).Status)
+	require.Equal(t, acpCommand{executable: bin}, cmd)
+	require.NoDirExists(t, root)
+	require.Equal(t, 1, countACPRuns(t, count))
+	require.Zero(t, requests.Load())
+	orig, err := os.ReadFile(bin)
+	require.NoError(t, err)
+	replaceSameMetaACP(t, bin, strings.Replace(string(orig), mistralVibeVersion, "0.0.1", 1))
+	require.Equal(t, "not_installed", GetMistralACPInstallStatus(cfg).Status)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
 	failed := waitACPInstallStatus(t, cfg, 30*time.Second)
-	require.Equal(t, acpStatusFailed, failed.Status)
-	require.Equal(t, int32(2), requests.Load())
+	require.Equal(t, "failed", failed.Status)
+	require.Contains(t, failed.Error, "503")
+	require.NotContains(t, failed.Error, "version mismatch")
+	require.Equal(t, int32(1), requests.Load())
+	require.Equal(t, 2, countACPRuns(t, count))
+	managed := writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), mistralVibeVersion)
+	require.NoError(t, acpWriteMarker(root, acpCommand{}))
+	for _, version := range []string{"0.0.1", mistralVibeVersion} {
+		writeMistralFakeACP(t, pathDir, version)
+		cmd, err = ensureACPRuntime(context.Background(), root)
+		require.NoError(t, err)
+		if version == mistralVibeVersion {
+			require.Equal(t, bin, cmd.executable)
+		} else {
+			require.Equal(t, managed, cmd.executable)
+		}
+	}
+	cancelACPTestJobs(root)
+	writeMistralFakeACP(t, pathDir, mistralVibeVersion, "SUB2API_FAKE_STDERR=broken")
+	cmd, err = ensureACPRuntime(context.Background(), root)
+	require.NoError(t, err)
+	require.Equal(t, managed, cmd.executable)
+	require.Equal(t, int32(1), requests.Load())
+	require.NoError(t, os.Remove(bin))
+	require.NoError(t, os.Symlink(managed, bin))
+	cancelACPTestJobs(root)
+	for name, target := range map[string]string{"direct": managed, "symlink": bin} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("PATH", filepath.Dir(target))
+			t.Cleanup(func() { cancelACPTestJobs(root) })
+			cmd, err := ensureACPRuntime(context.Background(), root)
+			require.NoError(t, err)
+			require.Equal(t, acpCommand{executable: target}, cmd)
+		})
+	}
+}
+
+func TestMistralACPPathReplacementAndCancellation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	requests := serveFakeACPRelease(t, mistralVibeVersion)
+	cfg, root := newACPTestConfig(t)
+	env, started, release := newACPHold(t)
+	bin := writeMistralFakeACP(t, dir, mistralVibeVersion, env...)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
+	started()
+	data, err := os.ReadFile(bin)
+	require.NoError(t, err)
+	replaceSameMetaACP(t, bin, strings.Replace(string(data), mistralVibeVersion, "0.0.1", 1))
+	release()
+	require.Equal(t, "ready", waitACPInstallStatus(t, cfg, 30*time.Second).Status)
+	require.Equal(t, int32(1), requests.Load())
+	require.FileExists(t, acpManagedBinary(root))
+	env, started, _ = newACPHold(t)
+	writeMistralFakeACP(t, dir, mistralVibeVersion, env...)
+	require.Equal(t, "verifying", StartMistralACPInstall(cfg).Status)
+	pid := started()
+	cancelACPTestJobs(root)
+	requireACPAgentExited(t, pid)
+	require.Equal(t, int32(1), requests.Load())
+	require.Equal(t, "ready", GetMistralACPInstallStatus(cfg).Status)
 }
 
 func TestMistralACPZipProgressAndCopyProgress(t *testing.T) {
@@ -1540,7 +1396,7 @@ func TestMistralACPZipProgressAndCopyProgress(t *testing.T) {
 		require.NoError(t, writer.Close())
 		return buffer.Bytes()
 	}
-	readStatus := func(state *acpInstallState) MistralACPInstallStatus {
+	readStatus := func(state *acpInstallJob) MistralACPInstallStatus {
 		acpInstallMu.Lock()
 		defer acpInstallMu.Unlock()
 		return state.status
@@ -1548,27 +1404,27 @@ func TestMistralACPZipProgressAndCopyProgress(t *testing.T) {
 
 	// The first ZIP frame clears earlier byte totals before any entry completes.
 	bad := zipArchive("../escape.txt")
-	initial := &acpInstallState{done: make(chan struct{})}
-	acpSetProgress(initial, acpStatusDownloading, "", "github", 0, 80, 500, 1000, true)
-	require.Error(t, extractACPArchive(writeACPTempFile(t, bad, "*.zip"), int64(len(bad)), t.TempDir(), true, initial))
+	initial := &acpInstallJob{done: make(chan struct{})}
+	initial.setProgress(MistralACPInstallStatus{Status: "downloading"}, 80, 500, 1000, true)
+	require.Error(t, extractACPRuntime(writeACPTempFile(t, bad, "*.zip"), int64(len(bad)), t.TempDir(), true, initial))
 	first := readStatus(initial)
-	require.Equal(t, acpStatusExtracting, first.Status)
+	require.Equal(t, "extracting", first.Status)
 	require.Equal(t, 80, first.Progress)
 	require.Zero(t, first.DownloadedBytes)
 	require.Zero(t, first.TotalBytes)
 
 	// A complete ZIP reports entry ratios inside its range without byte metrics.
 	good := zipArchive("file-0.txt", "file-1.txt", "file-2.txt", "file-3.txt", "file-4.txt", "file-5.txt")
-	state := &acpInstallState{done: make(chan struct{})}
-	acpSetProgress(state, acpStatusDownloading, "", "github", 0, 80, 500, 1000, true)
-	require.NoError(t, extractACPArchive(writeACPTempFile(t, good, "*.zip"), int64(len(good)), t.TempDir(), true, state))
+	state := &acpInstallJob{done: make(chan struct{})}
+	state.setProgress(MistralACPInstallStatus{Status: "downloading"}, 80, 500, 1000, true)
+	require.NoError(t, extractACPRuntime(writeACPTempFile(t, good, "*.zip"), int64(len(good)), t.TempDir(), true, state))
 	status := readStatus(state)
-	require.Equal(t, acpStatusExtracting, status.Status)
+	require.Equal(t, "extracting", status.Status)
 	require.Zero(t, status.DownloadedBytes)
 	require.Zero(t, status.TotalBytes)
 	require.Equal(t, 90, status.Progress)
 
-	acpSetProgress(state, acpStatusExtracting, "", "github", 80, 90, 99, 6, false)
+	state.setProgress(MistralACPInstallStatus{Status: "extracting", Progress: 80}, 90, 99, 6, false)
 	clamped := readStatus(state)
 	require.Equal(t, 90, clamped.Progress)
 	require.Zero(t, clamped.DownloadedBytes)
@@ -1577,7 +1433,7 @@ func TestMistralACPZipProgressAndCopyProgress(t *testing.T) {
 	// acpCopyProgress writes data before checking io.EOF.
 	var dst bytes.Buffer
 	var reported []int64
-	n, err := acpCopyProgress(&dst, &acpErrReader{data: []byte("hello-eof"), err: io.EOF}, func(v int64) {
+	n, err := acpCopyProgress(&dst, acpIOFunc(func(p []byte) (int, error) { return copy(p, "hello-eof"), io.EOF }), func(v int64) {
 		reported = append(reported, v)
 	})
 	require.NoError(t, err)
@@ -1588,18 +1444,18 @@ func TestMistralACPZipProgressAndCopyProgress(t *testing.T) {
 	// Only the exact io.EOF ends a copy; a joined EOF and read failure returns the failure.
 	readBoom := errors.New("connection reset")
 	dst.Reset()
-	n, err = acpCopyProgress(&dst, &acpErrReader{data: []byte("abc"), err: errors.Join(io.EOF, readBoom)}, nil)
+	n, err = acpCopyProgress(&dst, acpIOFunc(func(p []byte) (int, error) { return copy(p, "abc"), errors.Join(io.EOF, readBoom) }), nil)
 	require.ErrorIs(t, err, readBoom)
 	require.Equal(t, int64(3), n)
 	require.Equal(t, "abc", dst.String())
 
 	// Write errors and short writes take precedence over read errors.
 	writeBoom := errors.New("disk full")
-	n, err = acpCopyProgress(&acpPartialWriter{n: 2, err: writeBoom}, &acpErrReader{data: []byte("12345"), err: readBoom}, nil)
+	n, err = acpCopyProgress(acpIOFunc(func([]byte) (int, error) { return 2, writeBoom }), acpIOFunc(func(p []byte) (int, error) { return copy(p, "12345"), readBoom }), nil)
 	require.Equal(t, int64(2), n)
 	require.ErrorIs(t, err, writeBoom)
 
-	n, err = acpCopyProgress(&acpPartialWriter{n: 2, err: nil}, &acpErrReader{data: []byte("12345"), err: io.EOF}, nil)
+	n, err = acpCopyProgress(acpIOFunc(func([]byte) (int, error) { return 2, nil }), acpIOFunc(func(p []byte) (int, error) { return copy(p, "12345"), io.EOF }), nil)
 	require.Equal(t, int64(2), n)
 	require.ErrorIs(t, err, io.ErrShortWrite)
 
@@ -1612,17 +1468,24 @@ func TestMistralACPZipProgressAndCopyProgress(t *testing.T) {
 	}))
 	defer srv.Close()
 	attempted := false
-	_, _, err = downloadACPToTemp(context.Background(), srv.URL, filepath.Join(t.TempDir(), "missing"), ".x-*", "test", 16, nil, "", "", 0, 0, &attempted)
+	onProgress := func(done, total int64) {
+		if !attempted {
+			require.Zero(t, done)
+			require.Zero(t, total)
+		}
+		attempted = true
+	}
+	_, _, err = downloadACPToTemp(context.Background(), srv.URL, filepath.Join(t.TempDir(), "missing"), "test", 16, onProgress)
 	require.Error(t, err)
 	require.False(t, attempted, "a temp-file failure must not count as a release request")
 	require.Zero(t, hits.Load())
 
-	okFile, okSize, err := downloadACPToTemp(context.Background(), srv.URL, t.TempDir(), ".ok-*", "test", 16, nil, "", "", 0, 0, &attempted)
+	okFile, okSize, err := downloadACPToTemp(context.Background(), srv.URL, t.TempDir(), "test", 16, onProgress)
 	require.NoError(t, err)
 	require.True(t, attempted)
 	require.Equal(t, int64(16), okSize)
 	_ = okFile.Close()
-	_, _, err = downloadACPToTemp(context.Background(), srv.URL, t.TempDir(), ".big-*", "test", 15, nil, "", "", 0, 0, nil)
+	_, _, err = downloadACPToTemp(context.Background(), srv.URL, t.TempDir(), "test", 15, nil)
 	require.ErrorContains(t, err, "exceeds")
 	require.Equal(t, int32(2), hits.Load())
 }
@@ -1631,22 +1494,14 @@ func TestMistralACPLinuxGLIBCActivationFixtures(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux private glibc activation fixtures run on Linux")
 	}
-	spec, ok := acpCurrentSpec()
-	require.True(t, ok)
-
-	// Missing loader fails local activation with errACPGLIBCMissing without downloading.
 	root := t.TempDir()
-	bin := writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), mistralVibeVersion,
+	writeMistralFakeACP(t, filepath.Join(root, acpVersionDir), mistralVibeVersion,
 		"SUB2API_FAKE_STDERR="+acpShellQuote("error while loading shared libraries: libc.so.6: cannot open shared object file"),
 	)
-	_, glibcFailed, err := activateACPRuntime(context.Background(), root, acpCommand{executable: bin}, spec, true, false, "managed", nil)
-	require.ErrorIs(t, err, errACPGLIBCMissing)
-	require.True(t, glibcFailed)
-
 	// Directory at loader path fails directly as glibcSetupFailed and keeps v3.2.0 intact.
-	loader := acpGLIBCLoader(root, spec)
+	loader := acpGLIBCLoader(root)
 	require.NoError(t, os.MkdirAll(loader, 0700))
-	_, glibcFailed, err = activateACPRuntime(context.Background(), root, acpCommand{executable: bin}, spec, true, true, "managed", nil)
+	_, glibcFailed, err := activateACPRuntime(context.Background(), root, nil)
 	require.ErrorContains(t, err, "directory")
 	require.True(t, glibcFailed)
 	require.NoError(t, os.Remove(loader))
@@ -1658,8 +1513,8 @@ func TestMistralACPLinuxGLIBCActivationFixtures(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(loader), "libc.so.6"), []byte("so"), 0644))
 	require.NoError(t, os.WriteFile(loader, []byte("#!/bin/sh\necho 'vibe-acp "+mistralVibeVersion+"'\n"), 0700))
 
-	state := &acpInstallState{done: make(chan struct{})}
-	activated, glibcFailed, err := activateACPRuntime(context.Background(), root, acpCommand{executable: bin}, spec, true, false, "managed", state)
+	state := &acpInstallJob{done: make(chan struct{})}
+	activated, glibcFailed, err := activateACPRuntime(context.Background(), root, state)
 	require.NoError(t, err)
 	require.False(t, glibcFailed)
 	require.Equal(t, loader, activated.loader)
@@ -1669,7 +1524,148 @@ func TestMistralACPLinuxGLIBCActivationFixtures(t *testing.T) {
 	require.Equal(t, 99, progress)
 
 	require.NoError(t, os.WriteFile(loader, []byte("#!/bin/sh\necho 'vibe-acp 0.0.1'\n"), 0700))
-	_, glibcFailed, err = activateACPRuntime(context.Background(), root, acpCommand{executable: bin}, spec, true, false, "managed", nil)
+	_, glibcFailed, err = activateACPRuntime(context.Background(), root, nil)
 	require.ErrorContains(t, err, "version mismatch")
 	require.False(t, glibcFailed)
+}
+func TestMistralACPSessionReplyOrdering(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		m := &mistralACPManager{}
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &acpSession{notify: make(chan struct{}, 1)}
+		w := &acpWorker{ctx: ctx, cancel: cancel, state: acpWorkerActive, session: s, pending: map[uint64]*acpRPCResult{}, write: make(chan acpWrite, 2)}
+		startCall, _ := w.rpc(m)
+		result := &acpRPCResult{installSession: s}
+		go func() {
+			frame := <-w.write
+			frame.ack <- nil
+		}()
+		enqueued, canceled, err := startCall(ctx, "session/new", nil, result)
+		require.NoError(t, err)
+		require.True(t, enqueued)
+		require.False(t, canceled)
+		if late {
+			s.closed = true
+			w.session = &acpSession{id: "replacement"}
+		}
+		w.read(m, strings.NewReader(`{"id":1,"result":{"sessionId":"created"}}
+{"id":2,"method":"session/request_permission","params":{"sessionId":"created","toolCall":{"title":"run_typescript"},"options":[{"kind":"allow_once","optionId":"ok"}]}}
+`))
+		recvACP(t, result.done, "new session")
+		answer := recvACP(t, w.write, "permission response")
+		if late {
+			require.Error(t, result.err)
+			require.Empty(t, s.id)
+			require.Equal(t, "replacement", w.session.id)
+			require.Equal(t, "cancelled", gjson.GetBytes(answer.data, "result.outcome.outcome").String())
+		} else {
+			require.NoError(t, result.err)
+			require.Equal(t, "created", s.id)
+			require.Equal(t, "ok", gjson.GetBytes(answer.data, "result.outcome.optionId").String())
+		}
+		cancel()
+	}
+}
+
+func TestMistralACPCallCancellation(t *testing.T) {
+	m := &mistralACPManager{}
+	w := &acpWorker{ctx: context.Background(), pending: map[uint64]*acpRPCResult{}, write: make(chan acpWrite)}
+	startCall, call := w.rpc(m)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result := &acpRPCResult{done: make(chan struct{})}
+	done := result.done
+	sent, canceled, err := startCall(ctx, "session/prompt", nil, result)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, sent)
+	require.True(t, canceled)
+	recvACP(t, done, "pre-enqueue cancellation")
+	require.Empty(t, w.pending)
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-w.write
+		cancel()
+	}()
+	result = &acpRPCResult{}
+	sent, canceled, err = startCall(ctx, "session/prompt", nil, result)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, sent)
+	require.True(t, canceled)
+	require.Same(t, result, w.pending[2])
+	ctx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	go func() {
+		frame := <-w.write
+		frame.ack <- nil
+	}()
+	require.ErrorIs(t, call(ctx, "initialize", nil, nil), context.DeadlineExceeded)
+	w.closed = true
+	result = &acpRPCResult{}
+	sent, canceled, err = startCall(ctx, "session/prompt", nil, result)
+	require.ErrorIs(t, err, errACPWorkerStopped)
+	require.False(t, sent)
+	require.False(t, canceled)
+	recvACP(t, result.done, "registration failure")
+}
+
+func TestMistralACPLazyStartAndClose(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	env, started, _ := newACPHold(t)
+	writeMistralFakeACP(t, dir, mistralVibeVersion, env...)
+	cfg, root := newACPTestConfig(t)
+	svc := &OpenAIGatewayService{cfg: cfg}
+	result := make(chan error, 1)
+	go func() {
+		_, err := svc.mistralACPRuntime(context.Background())
+		result <- err
+	}()
+	pid := started()
+	require.NoDirExists(t, root)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := svc.mistralACPRuntime(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	svc.mistral.mu.Lock()
+	done := svc.mistral.ready
+	svc.mistral.mu.Unlock()
+	require.NotNil(t, done)
+	closed := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			svc.closeMistralRuntime()
+			closed <- struct{}{}
+		}()
+	}
+	recvACP(t, closed, "first shutdown")
+	recvACP(t, closed, "second shutdown")
+	recvACP(t, done, "shared startup")
+	require.Error(t, recvACP(t, result, "startup result"))
+	requireACPAgentExited(t, pid)
+	require.Nil(t, svc.mistral.manager)
+}
+
+func TestMistralACPPrivateLoaderFollowsExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("This fixture uses a Unix symbolic link.")
+	}
+	t.Setenv("PATH", t.TempDir())
+	_, root := newACPTestConfig(t)
+	target := writeMistralFakeACP(t, t.TempDir(), mistralVibeVersion)
+	bin := acpManagedBinary(root)
+	require.NoError(t, os.MkdirAll(filepath.Dir(bin), 0700))
+	require.NoError(t, os.Symlink(target, bin))
+	loader := acpGLIBCLoader(root)
+	require.NoError(t, os.MkdirAll(filepath.Dir(loader), 0700))
+	require.NoError(t, os.WriteFile(loader, []byte("loader"), 0700))
+	require.NoError(t, acpWriteMarker(root, acpCommand{loader: loader}))
+	cmd, ok, err := probeManagedACP(root)
+	require.NoError(t, err)
+	require.True(t, ok)
+	real, err := filepath.EvalSymlinks(target)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(filepath.Dir(real), "_internal"), cmd.internalDir)
+	require.NoError(t, os.Remove(bin))
+	require.Equal(t, cmd.internalDir, cmd.resolvedInternalDir())
 }

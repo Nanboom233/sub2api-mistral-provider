@@ -9,8 +9,55 @@ index 48b3fa4..3491c28 100644
 -  "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud",
 +  "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud", "mistral",
  ];
- 
+
  /** 全部平台全 null 的 map，用于断言归一化默认值 */
+diff --git a/frontend/src/api/admin/channelMonitor.ts b/frontend/src/api/admin/channelMonitor.ts
+index 6ac25d1..e0f7b3c 100644
+--- a/frontend/src/api/admin/channelMonitor.ts
++++ b/frontend/src/api/admin/channelMonitor.ts
+@@ -17,6 +17,7 @@ export type Provider =
+   | 'minimax'
+   | 'opencode_go'
+   | 'ollama_cloud'
++  | 'mistral'
+ export type MonitorStatus = 'operational' | 'degraded' | 'failed' | 'error'
+ export type BodyOverrideMode = 'off' | 'merge' | 'replace'
+ export type APIMode = 'chat_completions' | 'responses'
+@@ -28,7 +29,7 @@ export type CheckMode = 'probe' | 'quota' | 'quota_probe'
+
+ /** 配额快照中的单个用量窗口（与后端 domain.MonitorQuotaTier 一致）。 */
+ export interface MonitorQuotaTier {
+-  /** 5h | 7d | 7d-sonnet | 7d-fable | 30d | daily | weekly | total */
++  /** 5h | 7d | 7d-sonnet | 7d-fable | 30d | daily | weekly | monthly | total | vibe | api */
+   window: string
+   /** 同窗口多档时的机器标识（gemini shared/pro/flash、grok requests/tokens、antigravity 模型名） */
+   label?: string
+@@ -37,6 +38,8 @@ export interface MonitorQuotaTier {
+   limit?: number
+   /** RFC3339；空表示无重置时间 */
+   reset_at?: string
++  no_budget?: boolean
++  payg_enabled?: boolean
+ }
+
+ export interface MonitorBalance {
+@@ -46,7 +49,7 @@ export interface MonitorBalance {
+
+ /** 归一化配额快照（与后端 domain.MonitorQuotaSnapshot 一致）。 */
+ export interface MonitorQuotaSnapshot {
+-  /** usage | cn_quota | cn_balance */
++  /** usage | cn_quota | cn_balance | ollama_quota | mistral_quota */
+   source: string
+   success: boolean
+   tiers?: MonitorQuotaTier[]
+@@ -56,6 +59,7 @@ export interface MonitorQuotaSnapshot {
+   plan_level?: string
+   /** 401/403 鉴权失败标记（推导为 failed 状态） */
+   credential_invalid?: boolean
++  degraded_reason?: string
+   error?: string
+   fetched_at: string
+ }
 diff --git a/frontend/src/api/admin/index.ts b/frontend/src/api/admin/index.ts
 index 0616449..9f4f1ff 100644
 --- a/frontend/src/api/admin/index.ts
@@ -33,10 +80,10 @@ index 0616449..9f4f1ff 100644
    errorPassthrough: errorPassthroughAPI,
 diff --git a/frontend/src/api/admin/mistral.ts b/frontend/src/api/admin/mistral.ts
 new file mode 100644
-index 0000000..96da070
+index 0000000..acc76af
 --- /dev/null
 +++ b/frontend/src/api/admin/mistral.ts
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,28 @@
 +/**
 + * Admin Mistral API endpoints.
 + * Managed vibe-acp runtime status and install.
@@ -47,8 +94,6 @@ index 0000000..96da070
 +/** Runtime install status matching backend MistralACPInstallStatus. */
 +export interface MistralACPInstallStatus {
 +  status: 'not_installed' | 'downloading' | 'extracting' | 'installing_glibc' | 'verifying' | 'ready' | 'failed'
-+  version: string
-+  source?: string
 +  downloaded_bytes?: number
 +  total_bytes?: number
 +  progress: number
@@ -66,18 +111,16 @@ index 0000000..96da070
 +  return data
 +}
 +
-+const mistralAPI = { getACPStatus, installACP }
-+
-+export default mistralAPI
++export default { getACPStatus, installACP }
 diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
-index 7bd8ead..9843ac8 100644
+index 7bd8ead..355c58b 100644
 --- a/frontend/src/components/account/AccountUsageCell.vue
 +++ b/frontend/src/components/account/AccountUsageCell.vue
 @@ -540,6 +540,7 @@
          :account="account"
          @updated="handleOpenCodeGoUsageUpdated"
        />
-+      <MistralQuotaCell v-else-if="account.platform === 'mistral'" :account="account" />
++      <MistralQuotaCell v-else-if="account.platform === 'mistral' && cnQuotaCellVisible" :account="account" />
        <div v-else class="space-y-1">
          <!-- 子单元格各自按 模式×平台 判定可见；两者都不可见时（智谱 payg 无公开
               余额端点、coding 探测也不适用）才回落到占位符。 -->
@@ -90,36 +133,34 @@ index 7bd8ead..9843ac8 100644
    cnQuotaCellVisible as cnQuotaCellVisibleFn,
    cnBalanceCellVisible as cnBalanceCellVisibleFn,
 diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
-index 05afebd..36d28c3 100644
+index 32043b2..06b95e3 100644
 --- a/frontend/src/components/account/CreateAccountModal.vue
 +++ b/frontend/src/components/account/CreateAccountModal.vue
-@@ -745,6 +745,12 @@
+@@ -745,6 +745,11 @@
          </div>
        </div>
- 
+
 +      <MistralACPRuntimeField
-+        v-if="mistralACPActive"
-+        :active="show"
++        v-if="show && mistralApiKeyMode === 'vibe_acp'"
 +        @update:block-reason="mistralACPBlockReason = $event"
 +      />
 +
        <!-- Account Mode Selection (Kimi / Zhipu / DeepSeek) -->
        <div v-if="isCNPlatform && !isOpenCodeGoPlatform">
          <label class="input-label">{{ t('admin.accounts.cnProviders.accountMode.title') }}</label>
-@@ -3374,6 +3380,12 @@
+@@ -3374,6 +3379,11 @@
          </div>
        </div>
- 
+
 +      <MistralAccountFields
-+        v-if="form.platform === 'mistral' && accountCategory === 'apikey'"
++        v-if="mistralApiKeyMode && mistralApiKeyMode !== 'payg'"
 +        v-model="mistralAllowApiFallback"
-+        :mode="resolveProviderAccountMode('mistral', accountMode)"
 +      />
 +
        <div>
          <div class="mb-1 flex items-center gap-2">
            <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
-@@ -4044,41 +4056,43 @@
+@@ -4066,41 +4076,43 @@
          <button @click="handleClose" type="button" class="btn btn-secondary">
            {{ t('common.cancel') }}
          </button>
@@ -197,28 +238,29 @@ index 05afebd..36d28c3 100644
        </div>
        <div v-else class="flex justify-between gap-3">
          <button type="button" class="btn btn-secondary" @click="goBackToBasicInfo">
-@@ -4410,6 +4424,10 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
+@@ -4432,6 +4444,9 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
  import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
  import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
  import Toggle from '@/components/common/Toggle.vue'
 +import MistralAccountFields from './MistralAccountFields.vue'
 +import MistralACPRuntimeField from './MistralACPRuntimeField.vue'
 +import MistralHoverTooltip from './MistralHoverTooltip.vue'
-+import { applyMistralExtra } from './mistralAccount'
  import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
  import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
  import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
-@@ -4510,7 +4528,7 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
+@@ -4532,7 +4547,9 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
  const baseUrlHint = computed(() => {
    if (form.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
    if (form.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
 -  if (form.platform === 'grok') return ''
-+  if (form.platform === 'grok' || form.platform === 'mistral') return ''
++  if (form.platform === 'grok' || form.platform === 'mistral') {
++    return ''
++  }
    return t('admin.accounts.baseUrlHint')
  })
- 
-@@ -4543,6 +4561,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
- 
+
+@@ -4565,6 +4582,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
+
  const apiKeyValuePlaceholder = computed(() => {
    switch (form.platform) {
 +    case 'mistral':
@@ -226,7 +268,7 @@ index 05afebd..36d28c3 100644
      case 'openai':
        return 'sk-proj-...'
      case 'gemini':
-@@ -4661,6 +4681,7 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
+@@ -4683,6 +4702,7 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
  // ── 国产供应商（Kimi / Zhipu / DeepSeek）账号类型、API 协议与端点 ──
  // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 openCodeAccountMode。
  const accountMode = ref<string>('payg')
@@ -234,23 +276,20 @@ index 05afebd..36d28c3 100644
  const openCodeAccountMode = ref<OpenCodeAccountMode>('zen')
  // Ollama Cloud 双额度模式：legacy（5h/7d 滚动窗口）/ credits（月度美元信用池）。
  const ollamaAccountMode = ref<OllamaCloudAccountMode>('ollama_legacy')
-@@ -5367,6 +5388,15 @@ const form = reactive({
+@@ -5396,6 +5416,12 @@ const form = reactive({
    group_ids: [] as number[],
    expires_at: null as number | null
  })
-+const mistralACPActive = computed(
-+  () => form.platform === 'mistral' && accountCategory.value === 'apikey' && resolveProviderAccountMode('mistral', accountMode.value) === 'vibe_acp'
++const mistralApiKeyMode = computed(() =>
++  form.platform === 'mistral' && accountCategory.value === 'apikey'
++    ? resolveProviderAccountMode('mistral', accountMode.value)
++    : null
 +)
 +const mistralACPBlockReason = ref('')
-+watch([mistralACPActive, () => props.show], ([active, visible]) => {
-+  if (!active || !visible) {
-+    mistralACPBlockReason.value = ''
-+  }
-+}, { flush: 'sync' })
- 
+
  // Helper to check if current type needs OAuth flow
  const isOAuthFlow = computed(() => {
-@@ -5564,6 +5594,9 @@ watch(
+@@ -5594,6 +5620,9 @@ watch(
        anthropicAPIKeyAuthScheme.value = 'x_api_key'
        webSearchEmulationMode.value = 'default'
      }
@@ -260,18 +299,17 @@ index 05afebd..36d28c3 100644
      // 请求头覆写为平台相关配置（常用头集合不同），切换平台时清空，
      // 避免上一平台的配置行被提交到新平台账号
      headerOverrideEnabled.value = false
-@@ -5985,6 +6018,8 @@ const resetForm = () => {
+@@ -6016,6 +6045,7 @@ const resetForm = () => {
    upstreamGroupSyncEnabled.value = false
    createSchedulingThresholdOverrideEnabled.value = false
    createSchedulingThresholdOverrideValue.value = 100
 +  mistralAllowApiFallback.value = false
-+  mistralACPBlockReason.value = ''
    editQuotaLimit.value = null
    editQuotaDailyLimit.value = null
    editQuotaWeeklyLimit.value = null
-@@ -6311,6 +6346,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
+@@ -6351,6 +6381,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
  }
- 
+
  const handleSubmit = async () => {
 +  // The Mistral ACP runtime must be ready before a Vibe ACP account is sent.
 +  if (mistralACPBlockReason.value) {
@@ -280,18 +318,27 @@ index 05afebd..36d28c3 100644
    // For OAuth-based type, handle OAuth flow (goes to step 2)
    if (isOAuthFlow.value) {
      if (!isGrokSSOInputMethod.value && !form.name.trim()) {
-@@ -6605,7 +6644,8 @@ const handleSubmit = async () => {
+@@ -6645,7 +6679,17 @@ const handleSubmit = async () => {
    }
- 
+
    form.credentials = credentials
 -  const extra = buildAnthropicExtra(buildOpenAIExtra())
 +  const baseExtra = buildAnthropicExtra(buildOpenAIExtra())
-+  const extra = form.platform === 'mistral' ? applyMistralExtra(baseExtra, accountMode.value, mistralAllowApiFallback.value, 'create') : baseExtra
- 
++  let extra = baseExtra
++  if (mistralApiKeyMode.value) {
++    const next: Record<string, unknown> = { ...baseExtra }
++    if (mistralApiKeyMode.value === 'payg') {
++      delete next.allow_api_fallback
++    } else {
++      next.allow_api_fallback = mistralAllowApiFallback.value
++    }
++    extra = Object.keys(next).length ? next : undefined
++  }
+
    await doCreateAccount({
      ...form,
 diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
-index c7709c3..b5cb929 100644
+index 387cc4e..bde01e3 100644
 --- a/frontend/src/components/account/EditAccountModal.vue
 +++ b/frontend/src/components/account/EditAccountModal.vue
 @@ -57,7 +57,9 @@
@@ -305,19 +352,18 @@ index c7709c3..b5cb929 100644
              "
            />
            <p v-if="baseUrlHint" class="input-hint">{{ baseUrlHint }}</p>
-@@ -162,6 +164,11 @@
+@@ -162,6 +164,10 @@
              </button>
            </div>
          </div>
 +        <MistralACPRuntimeField
-+          v-if="mistralACPActive"
-+          :active="show"
++          v-if="show && mistralApiKeyMode === 'vibe_acp'"
 +          @update:block-reason="mistralACPBlockReason = $event"
 +        />
          <!-- Ollama Cloud credits 模式的月度信用额度（USD）：额度分母 -->
          <div v-if="isOllamaCreditsAccount" data-testid="edit-ollama-monthly-credit">
            <label class="input-label">{{ t('admin.accounts.ollamaCloud.accountMode.monthlyCreditUsd') }}</label>
-@@ -271,7 +278,9 @@
+@@ -271,7 +277,9 @@
                      ? 'sk-...'
                      : account.platform === 'grok'
                        ? 'xai-...'
@@ -328,20 +374,19 @@ index c7709c3..b5cb929 100644
              "
            />
            <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
-@@ -1954,6 +1963,12 @@
+@@ -1954,6 +1962,11 @@
          <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
        </div>
- 
+
 +      <MistralAccountFields
-+        v-if="account.platform === 'mistral' && account.type === 'apikey'"
++        v-if="mistralApiKeyMode && mistralApiKeyMode !== 'payg'"
 +        v-model="mistralAllowApiFallback"
-+        :mode="resolveProviderAccountMode('mistral', editAccountMode)"
 +      />
 +
        <UpstreamRequestIdHeaderField
          v-model="upstreamRequestIdHeader"
          :platform="account.platform"
-@@ -3470,35 +3485,37 @@
+@@ -3530,35 +3543,37 @@
          <button @click="handleClose" type="button" class="btn btn-secondary">
            {{ t('common.cancel') }}
          </button>
@@ -407,44 +452,42 @@ index c7709c3..b5cb929 100644
        </div>
      </template>
    </BaseDialog>
-@@ -3560,6 +3577,10 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
+@@ -3620,6 +3635,9 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
  import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
  import GroupSelector from '@/components/common/GroupSelector.vue'
  import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 +import MistralAccountFields from './MistralAccountFields.vue'
 +import MistralACPRuntimeField from './MistralACPRuntimeField.vue'
 +import MistralHoverTooltip from './MistralHoverTooltip.vue'
-+import { applyMistralExtra } from './mistralAccount'
  import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
  import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
  import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
-@@ -3772,7 +3793,7 @@ const baseUrlHint = computed(() => {
+@@ -3832,7 +3850,9 @@ const baseUrlHint = computed(() => {
    if (!props.account) return t('admin.accounts.baseUrlHint')
    if (props.account.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
    if (props.account.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
 -  if (props.account.platform === 'grok') return ''
-+  if (props.account.platform === 'grok' || props.account.platform === 'mistral') return ''
++  if (props.account.platform === 'grok' || props.account.platform === 'mistral') {
++    return ''
++  }
    return t('admin.accounts.baseUrlHint')
  })
- 
-@@ -3836,6 +3857,16 @@ const editApiProtocol = ref<CnApiProtocol>('adaptive')
+
+@@ -3896,6 +3916,13 @@ const editApiProtocol = ref<CnApiProtocol>('adaptive')
  const editOpenCodeGoProtocolRules = ref<OpenCodeGoProtocolRule[]>(cloneOpenCodeGoProtocolRules())
  // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 editOpenCodeAccountMode。
  const editAccountMode = ref<string>('payg')
 +const mistralAllowApiFallback = ref(false)
-+const mistralACPActive = computed(
-+  () => props.account?.platform === 'mistral' && props.account?.type === 'apikey' && resolveProviderAccountMode('mistral', editAccountMode.value) === 'vibe_acp'
++const mistralApiKeyMode = computed(() =>
++  props.account?.platform === 'mistral' && props.account.type === 'apikey'
++    ? resolveProviderAccountMode('mistral', editAccountMode.value)
++    : null
 +)
 +const mistralACPBlockReason = ref('')
-+watch([mistralACPActive, () => props.show], ([active, visible]) => {
-+  if (!active || !visible) {
-+    mistralACPBlockReason.value = ''
-+  }
-+}, { flush: 'sync' })
  const editOpenCodeAccountMode = ref<OpenCodeAccountMode>('go')
  // 国产厂商的接入模式只有 payg / coding。
  const cnPresetMode = computed<CnAccountMode>(() => (editAccountMode.value === 'coding' ? 'coding' : 'payg'))
-@@ -4801,6 +4832,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+@@ -4912,6 +4939,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
    mixedChannelWarningRawMessage.value = ''
    mixedChannelWarningAction.value = null
    form.name = newAccount.name
@@ -452,7 +495,7 @@ index c7709c3..b5cb929 100644
    form.notes = newAccount.notes || ''
    form.proxy_id = newAccount.proxy_id
    form.concurrency = newAccount.concurrency
-@@ -5090,6 +5122,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+@@ -5221,6 +5249,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
        if (!cnSupportsNativeResponses(newAccount.platform, currentOpenCodeOrCNMode()) && editApiProtocol.value === 'responses') {
          editApiProtocol.value = 'chat_completions'
        }
@@ -462,8 +505,8 @@ index c7709c3..b5cb929 100644
        const adaptiveDefaults = defaultCNAdaptiveBaseUrls(newAccount.platform, currentOpenCodeOrCNMode())
        const storedBaseUrls = (credentials.api_base_urls as Record<string, unknown> | undefined) || {}
        const legacyBaseUrl = typeof credentials.base_url === 'string' ? credentials.base_url.trim() : ''
-@@ -5875,6 +5910,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
- 
+@@ -6006,6 +6037,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
+
  const handleSubmit = async () => {
    if (!props.account) return
 +  // The Mistral ACP runtime must be ready before a Vibe ACP account is sent.
@@ -471,14 +514,17 @@ index c7709c3..b5cb929 100644
 +    return
 +  }
    const accountID = props.account.id
- 
+
    if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
-@@ -6697,6 +6736,10 @@ const handleSubmit = async () => {
+@@ -6852,6 +6887,13 @@ const handleSubmit = async () => {
        updatePayload.extra = newExtra
      }
- 
-+    if (props.account.platform === 'mistral' && props.account.type === 'apikey') {
-+      updatePayload.extra = applyMistralExtra(updatePayload.extra ?? props.account.extra, editAccountMode.value, mistralAllowApiFallback.value, 'edit')
+
++    if (mistralApiKeyMode.value) {
++      updatePayload.extra = {
++        ...(updatePayload.extra ?? props.account.extra),
++        allow_api_fallback: mistralApiKeyMode.value !== 'payg' && mistralAllowApiFallback.value
++      }
 +    }
 +
      // 上游ID头名只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。
@@ -486,198 +532,103 @@ index c7709c3..b5cb929 100644
      if (nextUpstreamRequestIdHeader !== readUpstreamRequestIdHeader(props.account.extra)) {
 diff --git a/frontend/src/components/account/MistralACPRuntimeField.vue b/frontend/src/components/account/MistralACPRuntimeField.vue
 new file mode 100644
-index 0000000..32ec506
+index 0000000..923a2d4
 --- /dev/null
 +++ b/frontend/src/components/account/MistralACPRuntimeField.vue
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,123 @@
 +<script setup lang="ts">
 +import { computed, onBeforeUnmount, ref, watch } from 'vue'
 +import { useI18n } from 'vue-i18n'
 +import { adminAPI } from '@/api/admin'
 +import type { MistralACPInstallStatus } from '@/api/admin/mistral'
++import { extractApiErrorMessage } from '@/utils/apiError'
 +import MistralHoverTooltip from './MistralHoverTooltip.vue'
 +
-+const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
 +const emit = defineEmits<{ 'update:blockReason': [reason: string] }>()
-+
 +const { t } = useI18n()
-+const POLL_INTERVAL = 500
-+type FieldStatus = MistralACPInstallStatus['status'] | 'checking'
-+interface RuntimeState {
-+  status: FieldStatus
-+  progress: number
-+  downloadedBytes: number
-+  totalBytes: number
-+  step: string
-+  error: string
-+}
-+
-+const createInitialState = (): RuntimeState => ({
-+  status: 'checking',
-+  progress: 0,
-+  downloadedBytes: 0,
-+  totalBytes: 0,
-+  step: '',
-+  error: ''
-+})
-+
-+const state = ref<RuntimeState>(createInitialState())
-+const startingInstall = ref(false)
-+// requestToken rejects stale replies after a newer request, deactivation, or unmount.
++const runtime = ref<MistralACPInstallStatus | null>(null)
++const starting = ref(false)
 +let requestToken = 0
 +let pollTimer: ReturnType<typeof setTimeout> | undefined
-+
-+const isInstalling = computed(() =>
-+  ['downloading', 'extracting', 'installing_glibc', 'verifying'].includes(state.value.status)
-+)
-+const statusLabelMap = computed<Record<FieldStatus, string>>(() => ({
-+  checking: t('admin.accounts.mistral.acpStatusChecking'),
-+  not_installed: t('admin.accounts.mistral.acpStatusNotInstalled'),
-+  downloading: t('admin.accounts.mistral.acpStatusDownloading'),
-+  extracting: t('admin.accounts.mistral.acpStatusExtracting'),
-+  installing_glibc: t('admin.accounts.mistral.acpStatusInstallingGlibc', { step: state.value.step }),
-+  verifying: t('admin.accounts.mistral.acpStatusVerifying'),
-+  ready: t('admin.accounts.mistral.acpStatusReady'),
-+  failed: t('admin.accounts.mistral.acpStatusFailed')
-+}))
-+const statusToneMap = computed<Record<FieldStatus, string>>(() => {
-+  const activeTone = 'bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300'
-+  return {
-+    checking: activeTone,
-+    not_installed: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300',
-+    downloading: activeTone,
-+    extracting: activeTone,
-+    installing_glibc: activeTone,
-+    verifying: activeTone,
-+    ready: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300',
-+    failed: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
-+  }
-+})
-+const statusLabel = computed(() => statusLabelMap.value[state.value.status] ?? '')
-+const statusTone = computed(() => statusToneMap.value[state.value.status] ?? statusToneMap.value.checking)
-+
-+const downloadDisabledReason = computed(() => {
-+  if (state.value.status === 'checking') {
-+    return t('admin.accounts.mistral.acpCheckingHint')
-+  }
-+  if (startingInstall.value || isInstalling.value) {
-+    return t('admin.accounts.mistral.acpInstallingHint')
-+  }
-+  return ''
-+})
-+const blockReason = computed(() => {
-+  if (!props.active || state.value.status === 'ready') {
-+    return ''
-+  }
-+  if (state.value.status === 'checking') {
-+    return t('admin.accounts.mistral.acpCheckingHint')
-+  }
-+  if (startingInstall.value || isInstalling.value) {
-+    return t('admin.accounts.mistral.acpInstallingSubmitHint')
-+  }
-+  if (state.value.status === 'failed') {
-+    return state.value.error || t('admin.accounts.mistral.acpDownloadFailed')
-+  }
-+  return t('admin.accounts.mistral.acpInstallRequiredHint')
-+})
-+const buttonLabel = computed(() => {
-+  if (startingInstall.value || state.value.status === 'downloading') {
-+    return t('admin.accounts.mistral.acpDownloadingButton')
-+  }
-+  if (isInstalling.value) {
-+    return t('admin.accounts.mistral.acpInstallingButton')
-+  }
-+  if (state.value.status === 'failed') {
-+    return t('admin.accounts.mistral.acpRetryButton')
-+  }
-+  return t('admin.accounts.mistral.acpDownloadButton')
-+})
-+const clampedProgress = computed(() => Math.min(100, Math.max(0, state.value.progress)))
 +const formatMB = (bytes: number) => (bytes / 1024 / 1024).toFixed(1)
-+const progressText = computed(() => {
-+  const percent = `${clampedProgress.value}%`
-+  if (state.value.totalBytes > 0) {
-+    return `${percent} · ${formatMB(state.value.downloadedBytes)} / ${formatMB(state.value.totalBytes)} MB`
++
++const view = computed(() => {
++  const status = runtime.value?.status ?? 'checking'
++  const { step = '', error, total_bytes: total = 0, downloaded_bytes: downloaded = 0 } = runtime.value ?? {}
++  const progress = ['downloading', 'extracting', 'installing_glibc', 'verifying'].includes(status)
++  const busy = starting.value || progress
++  const checking = status === 'checking'
++  const failure = status === 'failed' ? error || t('admin.accounts.mistral.acpDownloadFailed') : ''
++  const label = {
++    checking: t('admin.accounts.mistral.acpStatusChecking'),
++    not_installed: t('admin.accounts.mistral.acpStatusNotInstalled'),
++    downloading: t('admin.accounts.mistral.acpStatusDownloading'),
++    extracting: t('admin.accounts.mistral.acpStatusExtracting'),
++    installing_glibc: t('admin.accounts.mistral.acpStatusInstallingGlibc', { step }),
++    verifying: t('admin.accounts.mistral.acpStatusVerifying'),
++    ready: t('admin.accounts.mistral.acpStatusReady'),
++    failed: t('admin.accounts.mistral.acpStatusFailed')
++  }[status]
++  let tone = 'bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300'
++  if (status === 'not_installed') {
++    tone = 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300'
++  } else if (status === 'ready') {
++    tone = 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
++  } else if (status === 'failed') {
++    tone = 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
 +  }
-+  if (state.value.downloadedBytes > 0) {
-+    return `${formatMB(state.value.downloadedBytes)} MB`
-+  }
-+  return percent
++  const checkHint = checking ? t('admin.accounts.mistral.acpCheckingHint') : ''
++  const disabledReason = checkHint || (busy ? t('admin.accounts.mistral.acpInstallingHint') : '')
++  const blockReason = status === 'ready' ? '' : checkHint || (busy
++    ? t('admin.accounts.mistral.acpInstallingSubmitHint')
++    : failure || t('admin.accounts.mistral.acpInstallRequiredHint'))
++  const button = starting.value || status === 'downloading'
++    ? t('admin.accounts.mistral.acpDownloadingButton')
++    : progress ? t('admin.accounts.mistral.acpInstallingButton')
++      : failure ? t('admin.accounts.mistral.acpRetryButton') : t('admin.accounts.mistral.acpDownloadButton')
++  const percent = Math.min(100, Math.max(0, runtime.value?.progress ?? 0))
++  const progressText = total > 0
++    ? `${percent}% · ${formatMB(downloaded)} / ${formatMB(total)} MB`
++    : downloaded > 0 ? `${formatMB(downloaded)} MB` : `${percent}%`
++  return { status, label, tone, progress, percent, progressText, button, disabledReason, blockReason, failure }
 +})
 +
-+watch(blockReason, (reason) => {
++watch(() => view.value.blockReason, (reason) => {
 +  emit('update:blockReason', reason)
 +}, { immediate: true, flush: 'sync' })
 +
-+function clearPoll() {
-+  if (pollTimer !== undefined) {
-+    clearTimeout(pollTimer)
-+    pollTimer = undefined
-+  }
-+}
-+
-+async function runStatusRequest(call: () => Promise<MistralACPInstallStatus>, markStarting = false) {
-+  clearPoll()
-+  if (!props.active) {
-+    return
-+  }
++async function runStatusRequest() {
++  clearTimeout(pollTimer)
 +  const current = ++requestToken
-+  if (markStarting) {
-+    startingInstall.value = true
-+  }
++  let next: MistralACPInstallStatus
 +  try {
-+    const value = await call()
-+    if (current !== requestToken || !props.active) {
-+      return
-+    }
-+    state.value = {
-+      status: value.status,
-+      progress: value.progress,
-+      downloadedBytes: value.downloaded_bytes ?? 0,
-+      totalBytes: value.total_bytes ?? 0,
-+      step: value.step ?? '',
-+      error: value.error ?? ''
-+    }
-+  } catch (failure: unknown) {
-+    if (current !== requestToken || !props.active) {
-+      return
-+    }
-+    state.value = {
-+      ...state.value,
-+      status: 'failed',
-+      error: (failure as { message?: string })?.message || t('common.error')
-+    }
-+    return
-+  } finally {
-+    if (markStarting && current === requestToken && props.active) {
-+      startingInstall.value = false
-+    }
++    next = await (starting.value ? adminAPI.mistral.installACP() : adminAPI.mistral.getACPStatus())
++  } catch (failure) {
++    next = { status: 'failed', progress: 0, error: extractApiErrorMessage(failure, t('common.error')) }
 +  }
-+  if (current === requestToken && props.active && isInstalling.value) {
-+    pollTimer = setTimeout(() => void runStatusRequest(() => adminAPI.mistral.getACPStatus()), POLL_INTERVAL)
++  if (current !== requestToken) {
++    return
++  }
++  runtime.value = next
++  starting.value = false
++  if (current === requestToken && view.value.progress) {
++    pollTimer = setTimeout(runStatusRequest, 500)
 +  }
 +}
 +
 +function startDownload() {
-+  if (downloadDisabledReason.value) {
++  if (view.value.disabledReason) {
 +    return
 +  }
-+  void runStatusRequest(() => adminAPI.mistral.installACP(), true)
++  starting.value = true
++  void runStatusRequest()
 +}
 +
-+watch(() => props.active, (active) => {
-+  requestToken += 1
-+  clearPoll()
-+  startingInstall.value = false
-+  state.value = createInitialState()
-+  if (active) {
-+    void runStatusRequest(() => adminAPI.mistral.getACPStatus())
-+  }
-+}, { immediate: true, flush: 'sync' })
-+
++void runStatusRequest()
 +onBeforeUnmount(() => {
-+  requestToken += 1
-+  clearPoll()
++  requestToken++
++  clearTimeout(pollTimer)
++  emit('update:blockReason', '')
 +})
 +</script>
 +
@@ -687,46 +638,45 @@ index 0000000..32ec506
 +      <span class="input-label !mb-0">{{ t('admin.accounts.mistral.acpRuntimeTitle') }}</span>
 +      <span
 +        data-testid="mistral-acp-status"
-+        :class="['rounded-md px-2 py-0.5 text-[10px] font-medium', statusTone]"
-+      >{{ statusLabel }}</span>
-+      <MistralHoverTooltip v-if="state.status !== 'ready'" :text="downloadDisabledReason" class="ml-auto">
++        :class="['rounded-md px-2 py-0.5 text-[10px] font-medium', view.tone]"
++      >{{ view.label }}</span>
++      <MistralHoverTooltip v-if="view.status !== 'ready'" :text="view.disabledReason" class="ml-auto">
 +        <button
 +          type="button"
 +          data-testid="mistral-acp-download"
 +          class="btn btn-secondary btn-sm"
-+          :disabled="!!downloadDisabledReason"
++          :disabled="!!view.disabledReason"
 +          @click="startDownload"
-+        >{{ buttonLabel }}</button>
++        >{{ view.button }}</button>
 +      </MistralHoverTooltip>
 +    </div>
-+    <div v-if="isInstalling" class="flex items-center gap-2" data-testid="mistral-acp-progress">
++    <div v-if="view.progress" class="flex items-center gap-2" data-testid="mistral-acp-progress">
 +      <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
-+        <div class="h-full bg-green-500 transition-all duration-300" :style="{ width: `${clampedProgress}%` }"></div>
++        <div class="h-full bg-green-500 transition-all duration-300" :style="{ width: `${view.percent}%` }"></div>
 +      </div>
-+      <span class="shrink-0 text-[10px] text-gray-500 dark:text-gray-400">{{ progressText }}</span>
++      <span class="shrink-0 text-[10px] text-gray-500 dark:text-gray-400">{{ view.progressText }}</span>
 +    </div>
-+    <p v-if="state.status === 'failed'" role="alert" class="text-xs text-amber-600 dark:text-amber-400" data-testid="mistral-acp-error">{{ state.error || t('admin.accounts.mistral.acpDownloadFailed') }}</p>
++    <p v-if="view.status === 'failed'" role="alert" class="text-xs text-amber-600 dark:text-amber-400" data-testid="mistral-acp-error">{{ view.failure }}</p>
 +  </div>
 +</template>
 diff --git a/frontend/src/components/account/MistralAccountFields.vue b/frontend/src/components/account/MistralAccountFields.vue
 new file mode 100644
-index 0000000..5e5f515
+index 0000000..ed1ae20
 --- /dev/null
 +++ b/frontend/src/components/account/MistralAccountFields.vue
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,22 @@
 +<script setup lang="ts">
 +import { useId } from 'vue'
 +import { useI18n } from 'vue-i18n'
 +import Toggle from '@/components/common/Toggle.vue'
 +
-+defineProps<{ mode: string }>()
 +const enabled = defineModel<boolean>({ default: false })
 +const id = useId()
 +const { t } = useI18n()
 +</script>
 +
 +<template>
-+  <div v-if="mode !== 'payg'" class="flex items-center justify-between gap-3">
++  <div class="flex items-center justify-between gap-3">
 +    <label :for="id" class="text-sm text-gray-700 dark:text-gray-200">
 +      {{ t('admin.accounts.mistral.allowApiFallback') }}
 +    </label>
@@ -739,17 +689,17 @@ index 0000000..5e5f515
 +</template>
 diff --git a/frontend/src/components/account/MistralHoverTooltip.vue b/frontend/src/components/account/MistralHoverTooltip.vue
 new file mode 100644
-index 0000000..20aeac8
+index 0000000..736be60
 --- /dev/null
 +++ b/frontend/src/components/account/MistralHoverTooltip.vue
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,96 @@
 +<script setup lang="ts">
 +/**
 + * Shows a dark tooltip near its trigger when text is set. The tooltip opens on
 + * pointer hover and keyboard focus, and teleports to body so scroll containers
 + * and sticky headers do not clip it.
 + */
-+import { nextTick, ref, watch } from 'vue'
++import { ref, watch } from 'vue'
 +import { getTooltipPosition } from '@/utils/floatingPanel'
 +
 +const props = defineProps<{ text?: string }>()
@@ -765,7 +715,7 @@ index 0000000..20aeac8
 +  }
 +  const rect = triggerRef.value.getBoundingClientRect()
 +  const tipRect = tooltipRef.value.getBoundingClientRect()
-+  const next = getTooltipPosition(rect, { width: tipRect.width, height: tipRect.height }, window.innerWidth, window.innerHeight)
++  const next = getTooltipPosition(rect, tipRect, window.innerWidth, window.innerHeight)
 +  pos.value = {
 +    top: `${next.top}px`,
 +    left: `${next.left}px`,
@@ -775,9 +725,7 @@ index 0000000..20aeac8
 +}
 +
 +const open = () => {
-+  if (props.text) {
-+    visible.value = true
-+  }
++  visible.value = Boolean(props.text)
 +}
 +
 +const close = () => {
@@ -799,20 +747,14 @@ index 0000000..20aeac8
 +  if (!openState) {
 +    return
 +  }
-+  let active = true
++  updatePosition()
 +  window.addEventListener('scroll', updatePosition, true)
 +  window.addEventListener('resize', updatePosition)
-+  void nextTick(() => {
-+    if (active) {
-+      updatePosition()
-+    }
-+  })
 +  onCleanup(() => {
-+    active = false
 +    window.removeEventListener('scroll', updatePosition, true)
 +    window.removeEventListener('resize', updatePosition)
 +  })
-+})
++}, { flush: 'post' })
 +</script>
 +
 +<template>
@@ -849,10 +791,10 @@ index 0000000..20aeac8
 +</template>
 diff --git a/frontend/src/components/account/MistralQuotaCell.vue b/frontend/src/components/account/MistralQuotaCell.vue
 new file mode 100644
-index 0000000..e00d19d
+index 0000000..bb6f0f4
 --- /dev/null
 +++ b/frontend/src/components/account/MistralQuotaCell.vue
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,172 @@
 +<template>
 +  <div v-if="visible" data-test="mistral-quota" class="min-w-[220px] space-y-1">
 +    <div v-if="tiers.length" class="space-y-1">
@@ -860,8 +802,8 @@ index 0000000..e00d19d
 +        v-for="tier in tiers"
 +        :key="tier.window"
 +        data-test="mistral-quota-tier"
-+        :label="t(tier.window === 'vibe' ? 'admin.accounts.mistral.vibeBudget' : 'admin.accounts.mistral.apiBudget')"
-+        :color="tier.window === 'api' ? 'emerald' : 'indigo'"
++        :label="t(WINDOW_META[tier.window].label)"
++        :color="WINDOW_META[tier.window].color"
 +        :utilization="tier.used_percent"
 +        :resets-at="tier.reset_at"
 +      />
@@ -893,16 +835,21 @@ index 0000000..e00d19d
 +</script>
 +
 +<script setup lang="ts">
-+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
++import { computed, onBeforeUnmount, ref, watch } from 'vue'
++import { extractApiErrorMessage } from '@/utils/apiError'
 +import { useI18n } from 'vue-i18n'
 +import { adminAPI } from '@/api/admin'
 +import type { Account } from '@/types'
 +import { cnQuotaCellVisible } from './credentialsBuilder'
 +import UsageProgressBar from './UsageProgressBar.vue'
 +
-+type MistralWindow = 'vibe' | 'api'
++const WINDOW_META = {
++  vibe: { label: 'admin.accounts.mistral.vibeBudget', color: 'indigo' },
++  api: { label: 'admin.accounts.mistral.apiBudget', color: 'emerald' }
++} as const
++
 +interface MistralTier {
-+  window: MistralWindow
++  window: 'vibe' | 'api'
 +  used_percent: number
 +  reset_at?: string
 +}
@@ -916,112 +863,115 @@ index 0000000..e00d19d
 +const probeTiers = ref<MistralTier[] | null>(null)
 +let generation = 0
 +
-+const extra = () => (props.account.extra ?? {}) as Record<string, unknown>
-+const isMistralWindow = (window: unknown): window is MistralWindow => window === 'vibe' || window === 'api'
++const asObject = (value: unknown): Record<string, unknown> =>
++  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
++const snapshot = () => asObject(asObject(props.account.extra).mistral_usage_snapshot)
++const isMistralWindow = (window: unknown): window is MistralTier['window'] => window === 'vibe' || window === 'api'
 +
-+const snapshotTiers = computed<MistralTier[]>(() =>
-+  (['vibe', 'api'] as const).flatMap((window) => {
-+    const used = extra()[`mistral_${window}_used_percent`]
-+    const reset = extra()[`mistral_${window}_reset_at`]
-+    if (extra()[`mistral_${window}_initial_budget`] === 0 || typeof used !== 'number' || !Number.isFinite(used)) return []
-+    return [{ window, used_percent: used, reset_at: typeof reset === 'string' && reset ? reset : undefined }]
-+  })
-+)
++function toMistralTier(window: unknown, raw: unknown): MistralTier[] {
++  const { used_percent, initial_budget, reset_at } = asObject(raw)
++  if (!isMistralWindow(window) || initial_budget === 0 || typeof used_percent !== 'number' || !Number.isFinite(used_percent)) {
++    return []
++  }
++  return [{ window, used_percent, reset_at: typeof reset_at === 'string' && reset_at ? reset_at : undefined }]
++}
++
++const snapshotTiers = computed(() => Object.keys(WINDOW_META).flatMap(key => toMistralTier(key, snapshot()[key])))
 +const tiers = computed(() => probeTiers.value ?? snapshotTiers.value)
-+
 +const updatedAt = computed(() => {
-+  const value = extra().mistral_usage_updated_at
++  const value = snapshot().updated_at
 +  return typeof value === 'string' ? value : ''
 +})
 +const snapshotKey = computed(() => JSON.stringify([snapshotTiers.value, updatedAt.value]))
 +const connectionKey = computed(() => {
-+  const creds = (props.account.credentials ?? {}) as Record<string, unknown>
++  const creds = asObject(props.account.credentials)
 +  return JSON.stringify([
 +    props.account.proxy_id ?? null,
 +    creds.account_mode ?? null,
 +    creds.base_url ?? null,
 +    creds.api_base_urls ?? null,
++    creds.api_protocol ?? null,
 +    creds.header_override_enabled ?? null,
 +    creds.header_overrides ?? null
 +  ])
 +})
-+const autoProbeKey = computed(() => `${props.account.id}:${props.account.updated_at ?? ''}:${connectionKey.value}`)
-+
-+const snapshotIsStale = () => {
-+  const ts = new Date(updatedAt.value).getTime()
-+  return !updatedAt.value || Number.isNaN(ts) || Date.now() - ts > SNAPSHOT_STALE_MS
-+}
-+
-+const errorMessage = (e: unknown) => {
-+  const err = e as { message?: string; response?: { data?: { message?: string } } }
-+  return err?.response?.data?.message || err?.message || t('common.error')
-+}
++const autoProbeKey = () => `${props.account.id}:${props.account.updated_at ?? ''}:${connectionKey.value}`
 +
 +const probe = async (manual: boolean) => {
-+  if (loading.value) return
-+  const current = ++generation
-+  const accountID = props.account.id
-+  const conn = connectionKey.value
-+  const snap = snapshotKey.value
-+  const backoffKey = autoProbeKey.value
-+  const isCurrent = () =>
-+    current === generation && accountID === props.account.id && conn === connectionKey.value && snap === snapshotKey.value
++  if (loading.value) {
++    return
++  }
++  const reqGen = ++generation
++  const isCurrent = () => reqGen === generation
++  const key = autoProbeKey()
++  const until = Date.now() + AUTO_PROBE_DEBOUNCE_MS
++  if (!manual) {
++    autoProbeUntil.set(key, until)
++  }
 +  loading.value = true
 +  error.value = null
 +  try {
-+    const result = await adminAPI.cnProviders.queryQuota(accountID)
-+    if (result.status_code === 401 || result.status_code === 403 || result.status_code === 404) {
-+      autoProbeUntil.set(backoffKey, Date.now() + AUTH_BACKOFF_MS)
++    const result = await adminAPI.cnProviders.queryQuota(props.account.id)
++    if (!isCurrent()) {
++      return
 +    }
-+    if (!isCurrent()) return
++    if ([401, 403, 404].includes(result.status_code ?? 0)) {
++      autoProbeUntil.set(key, Date.now() + AUTH_BACKOFF_MS)
++    }
 +    if (result.success) {
-+      // The shared quota response type lists only the CN windows; Mistral
-+      // reports vibe/api windows on the same endpoint.
-+      probeTiers.value = ((result.tiers ?? []) as unknown as MistralTier[]).filter((tier) => isMistralWindow(tier.window))
++      probeTiers.value = (result.tiers ?? []).flatMap(tier => toMistralTier(tier.window, tier))
 +    } else if (manual) {
 +      error.value = result.error || t('common.error')
 +    }
 +  } catch (e) {
-+    if (isCurrent() && manual) error.value = errorMessage(e)
++    if (isCurrent() && manual) {
++      error.value = extractApiErrorMessage(e, t('common.error'))
++    }
 +  } finally {
-+    if (current === generation) loading.value = false
++    if (isCurrent()) {
++      loading.value = false
++    }
 +  }
 +}
 +
-+const maybeAutoProbe = () => {
-+  if (!visible.value || !snapshotIsStale()) return
-+  const key = autoProbeKey.value
-+  if (Date.now() < (autoProbeUntil.get(key) ?? 0)) return
-+  autoProbeUntil.set(key, Date.now() + AUTO_PROBE_DEBOUNCE_MS)
-+  void probe(false)
-+}
++watch([() => props.account.id, connectionKey, snapshotKey, () => props.account.updated_at],
++  ([id, connection, saved], [prevID, prevConnection, prevSaved], onCleanup) => {
++    const current = ++generation
++    loading.value = false
++    if (id !== prevID || connection !== prevConnection || saved !== prevSaved) {
++      probeTiers.value = null
++      error.value = null
++    }
++    queueMicrotask(() => {
++      if (current !== generation || !visible.value || probeTiers.value !== null) {
++        return
++      }
++      const key = autoProbeKey()
++      const now = Date.now()
++      const timestamp = Date.parse(updatedAt.value)
++      if (now - timestamp <= SNAPSHOT_STALE_MS || now < (autoProbeUntil.get(key) ?? 0)) {
++        return
++      }
++      void probe(false)
++      const request = generation
++      const until = autoProbeUntil.get(key)
++      onCleanup(() => {
++        if (generation === request && loading.value && until === autoProbeUntil.get(key)) {
++          autoProbeUntil.delete(key)
++        }
++      })
++    })
++  }, { immediate: true, flush: 'sync' })
 +
-+onMounted(maybeAutoProbe)
 +onBeforeUnmount(() => {
 +  generation++
 +})
-+
-+// A new account, connection, or saved edit may re-probe a stale snapshot; an
-+// edit that keeps the connection keeps the live probe bars.
-+watch([() => props.account.id, connectionKey, () => props.account.updated_at], ([id, conn], [prevId, prevConn]) => {
-+  if (id !== prevId || conn !== prevConn) {
-+    generation++
-+    probeTiers.value = null
-+    error.value = null
-+    loading.value = false
-+  }
-+  if (probeTiers.value == null) maybeAutoProbe()
-+})
-+watch(snapshotKey, () => {
-+  probeTiers.value = null
-+  maybeAutoProbe()
-+})
 +</script>
 diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
-index 9d2b7e0..cf68bd7 100644
+index 32082a4..dd6e5d2 100644
 --- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
 +++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
-@@ -824,7 +824,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+@@ -851,7 +851,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
      const labels = (testid: string) =>
        wrapper.get(`[data-testid="${testid}"]`).findAll('button').map(button => button.text().trim())
      expect(labels('platform-row-cn')).toEqual(['Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax'])
@@ -1036,15 +986,15 @@ index fab8f0c..47e7f83 100644
 +++ b/frontend/src/components/account/__tests__/credentialsBuilder.platformCatalog.spec.ts
 @@ -59,7 +59,7 @@ const legacyZenRules = [
  ]
- 
+
  function legacyIsMultiProtocol(platform: string): boolean {
 -  return ['kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud'].includes(platform)
 +  return ['kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud', 'mistral'].includes(platform)
  }
- 
+
  function legacySupportsResponses(platform: string): boolean {
 @@ -68,7 +68,7 @@ function legacySupportsResponses(platform: string): boolean {
- 
+
  function legacyHeaderOverride(platform: string, type: string): boolean {
    // ollama_cloud：后端 IsHeaderOverrideCapable 一直放行 apikey，旧前端漏列，改由清单驱动后对齐。
 -  if (['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud'].includes(platform)) {
@@ -1053,7 +1003,7 @@ index fab8f0c..47e7f83 100644
    }
    if (platform === 'grok') return type === 'apikey' || type === 'oauth'
 diff --git a/frontend/src/components/account/credentialsBuilder.ts b/frontend/src/components/account/credentialsBuilder.ts
-index d55a4ab..a9caf8b 100644
+index d55a4ab..75be072 100644
 --- a/frontend/src/components/account/credentialsBuilder.ts
 +++ b/frontend/src/components/account/credentialsBuilder.ts
 @@ -419,6 +419,10 @@ export function providerModeLabel(mode: string, t: (key: string) => string): str
@@ -1067,42 +1017,127 @@ index d55a4ab..a9caf8b 100644
      default:
        return mode
    }
-@@ -705,6 +709,7 @@ export function cnQuotaCellVisible(account: CNUsageCellAccount): boolean {
+@@ -705,6 +709,9 @@ export function cnQuotaCellVisible(account: CNUsageCellAccount): boolean {
    const { platform } = account
    const mode = cnUsageCellAccountMode(account)
    if (platform === 'opencode_go') return mode !== 'zen'
-+  if (platform === 'mistral') return officialAccountAPISupported(account, mode)
++  if (platform === 'mistral') {
++    return officialAccountAPISupported(account, mode)
++  }
    // Command Code、Cline：订阅窗口与积分由一次探测同时刷新。
    if (OFFICIAL_ACCOUNT_API_PLATFORMS.includes(platform)) return officialAccountAPISupported(account, mode)
    return (platform === 'kimi' || platform === 'zhipu' || platform === 'minimax') && mode === 'coding'
-diff --git a/frontend/src/components/account/mistralAccount.ts b/frontend/src/components/account/mistralAccount.ts
-new file mode 100644
-index 0000000..465576f
---- /dev/null
-+++ b/frontend/src/components/account/mistralAccount.ts
-@@ -0,0 +1,22 @@
-+import { resolveProviderAccountMode } from './credentialsBuilder'
-+
-+/**
-+ * Returns a copy of extra with the Mistral API fallback flag. PayG accounts
-+ * have no fallback: create omits the key, edit stores false.
-+ */
-+export function applyMistralExtra(
-+  extra: object | undefined,
-+  accountMode: unknown,
-+  allowApiFallback: boolean,
-+  formMode: 'create' | 'edit'
-+): Record<string, unknown> | undefined {
-+  const next: Record<string, unknown> = { ...extra }
-+  if (resolveProviderAccountMode('mistral', accountMode) !== 'payg') {
-+    next.allow_api_fallback = allowApiFallback
-+  } else if (formMode === 'edit') {
-+    next.allow_api_fallback = false
-+  } else {
-+    delete next.allow_api_fallback
-+  }
-+  return Object.keys(next).length > 0 ? next : undefined
-+}
+diff --git a/frontend/src/components/admin/monitor/MonitorFiltersBar.vue b/frontend/src/components/admin/monitor/MonitorFiltersBar.vue
+index 46cfded..aae8ee7 100644
+--- a/frontend/src/components/admin/monitor/MonitorFiltersBar.vue
++++ b/frontend/src/components/admin/monitor/MonitorFiltersBar.vue
+@@ -78,6 +78,7 @@ import {
+   PROVIDER_MINIMAX,
+   PROVIDER_OPENCODE_GO,
+   PROVIDER_OLLAMA_CLOUD,
++  PROVIDER_MISTRAL,
+ } from '@/constants/channelMonitor'
+
+ defineProps<{
+@@ -110,6 +111,7 @@ const providerFilterOptions = computed(() => [
+   { value: PROVIDER_MINIMAX, label: t('monitorCommon.providers.minimax') },
+   { value: PROVIDER_OPENCODE_GO, label: t('monitorCommon.providers.opencode_go') },
+   { value: PROVIDER_OLLAMA_CLOUD, label: t('monitorCommon.providers.ollama_cloud') },
++  { value: PROVIDER_MISTRAL, label: t('monitorCommon.providers.mistral') },
+ ])
+
+ const enabledFilterOptions = computed(() => [
+diff --git a/frontend/src/components/admin/monitor/MonitorFormDialog.vue b/frontend/src/components/admin/monitor/MonitorFormDialog.vue
+index cdef6fd..b863475 100644
+--- a/frontend/src/components/admin/monitor/MonitorFormDialog.vue
++++ b/frontend/src/components/admin/monitor/MonitorFormDialog.vue
+@@ -272,6 +272,8 @@ import {
+   PROVIDER_MINIMAX,
+   PROVIDER_OPENCODE_GO,
+   PROVIDER_OLLAMA_CLOUD,
++  PROVIDER_MISTRAL,
++  QUOTA_ONLY_PROVIDERS,
+   API_MODE_CHAT_COMPLETIONS,
+   API_MODE_RESPONSES,
+   CHECK_MODE_PROBE,
+@@ -482,6 +484,7 @@ const providerOptions = computed<ProviderOption[]>(() => [
+   { value: PROVIDER_MINIMAX, label: t('monitorCommon.providers.minimax') },
+   { value: PROVIDER_OPENCODE_GO, label: t('monitorCommon.providers.opencode_go') },
+   { value: PROVIDER_OLLAMA_CLOUD, label: t('monitorCommon.providers.ollama_cloud') },
++  { value: PROVIDER_MISTRAL, label: t('monitorCommon.providers.mistral') },
+ ])
+
+ // 国产 provider 预填的官方 endpoint（仅探活侧；配额模式 endpoint 可留空）。
+@@ -501,28 +504,29 @@ interface CheckModeOption {
+   disabled: boolean
+ }
+
+-const checkModeOptions = computed<CheckModeOption[]>(() => [
+-  {
+-    value: CHECK_MODE_PROBE,
+-    label: t('admin.channelMonitor.form.checkModeProbe'),
+-    hint: t('admin.channelMonitor.form.checkModeProbeHint'),
+-    // antigravity 无探活 adapter，仅配额模式。
+-    disabled: form.provider === PROVIDER_ANTIGRAVITY,
+-  },
+-  {
+-    value: CHECK_MODE_QUOTA,
+-    label: t('admin.channelMonitor.form.checkModeQuota'),
+-    hint: t('admin.channelMonitor.form.checkModeQuotaHint'),
+-    disabled: false,
+-  },
+-  {
+-    value: CHECK_MODE_QUOTA_PROBE,
+-    label: t('admin.channelMonitor.form.checkModeQuotaProbe'),
+-    hint: t('admin.channelMonitor.form.checkModeQuotaProbeHint'),
+-    // antigravity 无探活 adapter，只支持配额模式。
+-    disabled: form.provider === PROVIDER_ANTIGRAVITY,
+-  },
+-])
++const checkModeOptions = computed<CheckModeOption[]>(() => {
++  const quotaOnly = QUOTA_ONLY_PROVIDERS.includes(form.provider)
++  return [
++    {
++      value: CHECK_MODE_PROBE,
++      label: t('admin.channelMonitor.form.checkModeProbe'),
++      hint: t('admin.channelMonitor.form.checkModeProbeHint'),
++      disabled: quotaOnly,
++    },
++    {
++      value: CHECK_MODE_QUOTA,
++      label: t('admin.channelMonitor.form.checkModeQuota'),
++      hint: t('admin.channelMonitor.form.checkModeQuotaHint'),
++      disabled: false,
++    },
++    {
++      value: CHECK_MODE_QUOTA_PROBE,
++      label: t('admin.channelMonitor.form.checkModeQuotaProbe'),
++      hint: t('admin.channelMonitor.form.checkModeQuotaProbeHint'),
++      disabled: quotaOnly,
++    },
++  ]
++})
+
+ function checkModeButtonClass(mode: CheckMode): string {
+   const active = form.check_mode === mode
+@@ -683,15 +687,10 @@ function selectProvider(provider: Provider) {
+   form.account_id = null
+   pinnedAccount.value = null
+   accountHydrationFailed.value = false
+-  // antigravity 仅配额模式：切到它时强制 quota（checkModeOptions 同步禁用其余项）。
+-  if (provider === PROVIDER_ANTIGRAVITY && form.check_mode !== CHECK_MODE_QUOTA) {
++  if (QUOTA_ONLY_PROVIDERS.includes(provider) && form.check_mode !== CHECK_MODE_QUOTA) {
+     form.check_mode = CHECK_MODE_QUOTA
+   }
+-  // 对称还原：从 antigravity 切走时撤掉强制 quota，否则编辑存量 antigravity
+-  // 监控换平台后仍停留在 quota（目标平台未必支持），update 会携带残留配置。
+-  // 同步清掉 quota 占位模型（loadFromMonitor 回填的 'quota'），否则切回
+-  // probe 后拿 'quota' 当探活模型（与离开 grok 清 DEFAULT_GROK_MODEL 同理）。
+-  if (previousProvider === PROVIDER_ANTIGRAVITY && form.check_mode === CHECK_MODE_QUOTA) {
++  if (QUOTA_ONLY_PROVIDERS.includes(previousProvider) && !QUOTA_ONLY_PROVIDERS.includes(provider) && form.check_mode === CHECK_MODE_QUOTA) {
+     form.check_mode = CHECK_MODE_PROBE
+     if (form.primary_model.trim() === 'quota') form.primary_model = ''
+   }
 diff --git a/frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts b/frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts
 index e6fbc97..357e903 100644
 --- a/frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts
@@ -1128,9 +1163,117 @@ index 2a05bf7..4884ddb 100644
 +      modelLower.includes('voxtral') || modelLower.includes('magistral') ||
 +      modelLower.includes('ministral') || modelLower.includes('devstral') ||
 +      modelLower.includes('shieldstral') || modelLower.includes('timestral') || modelLower.includes('clipstral')) return 'mistral'
- 
+
    // Meta Llama
    if (modelLower.includes('llama')) return 'meta'
+diff --git a/frontend/src/components/common/MonitorQuotaView.vue b/frontend/src/components/common/MonitorQuotaView.vue
+index a155be9..2824e25 100644
+--- a/frontend/src/components/common/MonitorQuotaView.vue
++++ b/frontend/src/components/common/MonitorQuotaView.vue
+@@ -9,17 +9,33 @@
+
+     <!-- 用量窗口条形图（复用账号页 UsageProgressBar：同阈值配色、同倒计时格式） -->
+     <div v-if="snapshot.success && tierRows.length" class="space-y-1">
+-      <UsageProgressBar
+-        v-for="row in tierRows"
+-        :key="row.key"
+-        data-testid="monitor-quota-tier"
+-        :label="row.label"
+-        :title="row.title"
+-        label-width="auto"
+-        :color="row.color"
+-        :utilization="row.tier.used_percent"
+-        :resets-at="row.tier.reset_at ?? null"
+-      />
++      <template v-for="row in tierRows" :key="row.key">
++        <div
++          v-if="row.tier.no_budget"
++          data-testid="monitor-quota-tier"
++          :title="row.title"
++          class="flex items-center justify-between gap-2 text-[10px]"
++        >
++          <span class="font-medium text-gray-600 dark:text-gray-300">{{ row.label }}</span>
++          <span
++            :class="row.tier.payg_enabled === true
++              ? 'font-medium text-emerald-600 dark:text-emerald-400'
++              : 'font-medium text-amber-600 dark:text-amber-400'"
++          >
++            {{ noBudgetStatusLabel(row.tier) }}
++          </span>
++        </div>
++        <UsageProgressBar
++          v-else
++          data-testid="monitor-quota-tier"
++          :label="row.label"
++          :title="row.title"
++          label-width="auto"
++          :color="row.color"
++          :utilization="row.tier.used_percent"
++          :resets-at="row.tier.reset_at ?? null"
++        />
++      </template>
+     </div>
+
+     <!-- 余额（国产 payg；支持多币种） -->
+@@ -33,8 +49,14 @@
+       </span>
+     </div>
+
+-    <div v-if="!snapshot.success" class="truncate text-[10px] text-red-600 dark:text-red-400" :title="snapshot.error" data-testid="monitor-quota-error">
+-      {{ truncatedError }}
++    <div
++      v-if="!snapshot.success"
++      class="text-[10px] text-red-600 dark:text-red-400"
++      :class="isMistral ? 'max-w-60 whitespace-normal break-words' : 'truncate'"
++      :title="snapshot.error"
++      data-testid="monitor-quota-error"
++    >
++      {{ displayError }}
+     </div>
+   </div>
+ </template>
+@@ -75,9 +97,12 @@ const windowI18nKeys: Record<string, string> = {
+   '7d-sonnet': 'monitorCommon.quota.windows.7dSonnet',
+   '7d-fable': 'monitorCommon.quota.windows.7dFable',
+   weekly: 'monitorCommon.quota.windows.weekly',
++  monthly: 'monitorCommon.quota.windows.monthly',
+   daily: 'monitorCommon.quota.windows.daily',
+   '30d': 'monitorCommon.quota.windows.30d',
+   total: 'monitorCommon.quota.windows.total',
++  vibe: 'monitorCommon.quota.windows.vibe',
++  api: 'monitorCommon.quota.windows.api',
+ }
+
+ const labelI18nKeys: Record<string, string> = {
+@@ -101,6 +126,16 @@ function tierLabel(tier: MonitorQuotaTier): string {
+   return `${label}/${window}`
+ }
+
++function noBudgetStatusLabel(tier: MonitorQuotaTier): string {
++  if (tier.payg_enabled === true) {
++    return `${t('monitorCommon.quota.noBudget')} · ${t('monitorCommon.quota.paygOn')}`
++  }
++  if (tier.payg_enabled === false) {
++    return `${t('monitorCommon.quota.noBudget')} · ${t('monitorCommon.quota.paygOff')}`
++  }
++  return t('monitorCommon.quota.noBudget')
++}
++
+ // tier 配色按数组顺序轮转（UsageProgressBar 支持的色板）。
+ const tierColors: TierColor[] = ['indigo', 'emerald', 'purple', 'amber']
+
+@@ -124,8 +159,9 @@ const balanceRows = computed(() => {
+   return []
+ })
+
+-const truncatedError = computed(() => {
++const isMistral = computed(() => props.snapshot?.source === 'mistral_quota')
++const displayError = computed(() => {
+   const error = props.snapshot?.error || t('monitorCommon.quota.unavailable')
+-  return error.length > 48 ? `${error.slice(0, 48)}…` : error
++  return !isMistral.value && error.length > 48 ? `${error.slice(0, 48)}…` : error
+ })
+ </script>
 diff --git a/frontend/src/components/common/PlatformIcon.vue b/frontend/src/components/common/PlatformIcon.vue
 index be9d759..2fde88a 100644
 --- a/frontend/src/components/common/PlatformIcon.vue
@@ -1165,11 +1308,80 @@ index ff8f376..7ae57a3 100644
      composite: 'Composite'
    }
    const label = labels[platform]
+diff --git a/frontend/src/components/user/monitor/MonitorCard.vue b/frontend/src/components/user/monitor/MonitorCard.vue
+index 424b6b9..8010a28 100644
+--- a/frontend/src/components/user/monitor/MonitorCard.vue
++++ b/frontend/src/components/user/monitor/MonitorCard.vue
+@@ -103,6 +103,7 @@ const PROVIDER_TINT: Record<string, string> = {
+   deepseek: 'text-teal-600 dark:text-teal-300',
+   opencode_go: 'text-amber-700 dark:text-amber-300',
+   ollama_cloud: 'text-stone-600 dark:text-stone-300',
++  mistral: 'text-orange-600 dark:text-orange-300',
+ }
+
+ const props = defineProps<{
+diff --git a/frontend/src/components/user/monitor/ProviderIcon.vue b/frontend/src/components/user/monitor/ProviderIcon.vue
+index 4e6e566..123200f 100644
+--- a/frontend/src/components/user/monitor/ProviderIcon.vue
++++ b/frontend/src/components/user/monitor/ProviderIcon.vue
+@@ -94,6 +94,11 @@ const PROVIDER_ICONS: Record<Provider, IconData> = {
+       'M7.905 1.09c.216.085.411.225.588.41.295.306.544.744.734 1.263.191.522.315 1.1.362 1.68a5.054 5.054 0 012.049-.636l.051-.004c.87-.07 1.73.087 2.48.474.101.053.2.11.297.17.05-.569.172-1.134.36-1.644.19-.52.439-.957.733-1.264a1.67 1.67 0 01.589-.41c.257-.1.53-.118.796-.042.401.114.745.368 1.016.737.248.337.434.769.561 1.287.23.934.27 2.163.115 3.645l.053.04.026.019c.757.576 1.284 1.397 1.563 2.35.435 1.487.216 3.155-.534 4.088l-.018.021.002.003c.417.762.67 1.567.724 2.4l.002.03c.064 1.065-.2 2.137-.814 3.19l-.007.01.01.024c.472 1.157.62 2.322.438 3.486l-.006.039a.651.651 0 01-.747.536.648.648 0 01-.54-.742c.167-1.033.01-2.069-.48-3.123a.643.643 0 01.04-.617l.004-.006c.604-.924.854-1.83.8-2.72-.046-.779-.325-1.544-.8-2.273a.644.644 0 01.18-.886l.009-.006c.243-.159.467-.565.58-1.12a4.229 4.229 0 00-.095-1.974c-.205-.7-.58-1.284-1.105-1.683-.595-.454-1.383-.673-2.38-.61a.653.653 0 01-.632-.371c-.314-.665-.772-1.141-1.343-1.436a3.288 3.288 0 00-1.772-.332c-1.245.099-2.343.801-2.67 1.686a.652.652 0 01-.61.425c-1.067.002-1.893.252-2.497.703-.522.39-.878.935-1.066 1.588a4.07 4.07 0 00-.068 1.886c.112.558.331 1.02.582 1.269l.008.007c.212.207.257.53.109.785-.36.622-.629 1.549-.673 2.44-.05 1.018.186 1.902.719 2.536l.016.019a.643.643 0 01.095.69c-.576 1.236-.753 2.252-.562 3.052a.652.652 0 01-1.269.298c-.243-1.018-.078-2.184.473-3.498l.014-.035-.008-.012a4.339 4.339 0 01-.598-1.309l-.005-.019a5.764 5.764 0 01-.177-1.785c.044-.91.278-1.842.622-2.59l.012-.026-.002-.002c-.293-.418-.51-.953-.63-1.545l-.005-.024a5.352 5.352 0 01.093-2.49c.262-.915.777-1.701 1.536-2.269.06-.045.123-.09.186-.132-.159-1.493-.119-2.73.112-3.67.127-.518.314-.95.562-1.287.27-.368.614-.622 1.015-.737.266-.076.54-.059.797.042zm4.116 9.09c.936 0 1.8.313 2.446.855.63.527 1.005 1.235 1.005 1.94 0 .888-.406 1.58-1.133 2.022-.62.375-1.451.557-2.403.557-1.009 0-1.871-.259-2.493-.734-.617-.47-.963-1.13-.963-1.845 0-.707.398-1.417 1.056-1.946.668-.537 1.55-.849 2.485-.849zm0 .896a3.07 3.07 0 00-1.916.65c-.461.37-.722.835-.722 1.25 0 .428.21.829.61 1.134.455.347 1.124.548 1.943.548.799 0 1.473-.147 1.932-.426.463-.28.7-.686.7-1.257 0-.423-.246-.89-.683-1.256-.484-.405-1.14-.643-1.864-.643zm.662 1.21l.004.004c.12.151.095.37-.056.49l-.292.23v.446a.375.375 0 01-.376.373.375.375 0 01-.376-.373v-.46l-.271-.218a.347.347 0 01-.052-.49.353.353 0 01.494-.051l.215.172.22-.174a.353.353 0 01.49.051zm-5.04-1.919c.478 0 .867.39.867.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zm8.706 0c.48 0 .868.39.868.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zM7.44 2.3l-.003.002a.659.659 0 00-.285.238l-.005.006c-.138.189-.258.467-.348.832-.17.692-.216 1.631-.124 2.782.43-.128.899-.208 1.404-.237l.01-.001.019-.034c.046-.082.095-.161.148-.239.123-.771.022-1.692-.253-2.444-.134-.364-.297-.65-.453-.813a.628.628 0 00-.107-.09L7.44 2.3zm9.174.04l-.002.001a.628.628 0 00-.107.09c-.156.163-.32.45-.453.814-.29.794-.387 1.776-.23 2.572l.058.097.008.014h.03a5.184 5.184 0 011.466.212c.086-1.124.038-2.043-.128-2.722-.09-.365-.21-.643-.349-.832l-.004-.006a.659.659 0 00-.285-.239h-.004z',
+     ],
+   },
++  mistral: {
++    paths: [
++      'M3.428 3.4h3.429v3.428h3.429v3.429h-.002 3.431V6.828h3.427V3.4h3.43v13.714H24v3.429H13.714v-3.428h-3.428v-3.429h-3.43v3.428h3.43v3.429H0v-3.429h3.428V3.4zm10.286 13.715h3.428v-3.429h-3.427v3.429z',
++    ],
++  },
+ }
+
+ const props = withDefaults(defineProps<{
+diff --git a/frontend/src/composables/useChannelMonitorFormat.ts b/frontend/src/composables/useChannelMonitorFormat.ts
+index b3afaa5..f1c26ea 100644
+--- a/frontend/src/composables/useChannelMonitorFormat.ts
++++ b/frontend/src/composables/useChannelMonitorFormat.ts
+@@ -24,6 +24,7 @@ import {
+   PROVIDER_MINIMAX,
+   PROVIDER_OPENCODE_GO,
+   PROVIDER_OLLAMA_CLOUD,
++  PROVIDER_MISTRAL,
+   PROVIDERS,
+   STATUS_OPERATIONAL,
+   STATUS_DEGRADED,
+@@ -123,6 +124,8 @@ export function useChannelMonitorFormat() {
+         return 'bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
+       case PROVIDER_OLLAMA_CLOUD:
+         return 'bg-stone-100 text-stone-700 dark:bg-stone-500/15 dark:text-stone-300'
++      case PROVIDER_MISTRAL:
++        return 'bg-orange-100 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300'
+       default:
+         return NEUTRAL_BADGE
+     }
+@@ -195,6 +198,10 @@ export function useChannelMonitorFormat() {
+         return active
+           ? 'border-stone-500 bg-stone-50 text-stone-700 dark:bg-stone-500/15 dark:text-stone-300 dark:border-stone-400'
+           : 'border-gray-200 bg-white text-gray-600 hover:border-stone-300 hover:text-stone-700 dark:border-dark-700 dark:bg-dark-800 dark:text-gray-400 dark:hover:border-stone-500/50'
++      case PROVIDER_MISTRAL:
++        return active
++          ? 'border-orange-500 bg-orange-50 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300 dark:border-orange-400'
++          : 'border-gray-200 bg-white text-gray-600 hover:border-orange-300 hover:text-orange-700 dark:border-dark-700 dark:bg-dark-800 dark:text-gray-400 dark:hover:border-orange-500/50'
+       default:
+         return active
+           ? 'border-gray-400 bg-gray-50 text-gray-700 dark:border-dark-500 dark:bg-dark-700 dark:text-gray-200'
+@@ -285,6 +292,8 @@ export function providerGradient(provider: string): string {
+       return 'bg-gradient-to-br from-amber-50 to-amber-100 dark:from-amber-500/10 dark:to-amber-500/20'
+     case PROVIDER_OLLAMA_CLOUD:
+       return 'bg-gradient-to-br from-stone-50 to-stone-200 dark:from-stone-500/10 dark:to-stone-500/20'
++    case PROVIDER_MISTRAL:
++      return 'bg-gradient-to-br from-orange-50 to-amber-100 dark:from-orange-500/10 dark:to-amber-500/20'
+     default:
+       return 'bg-gradient-to-br from-gray-100 to-gray-200 dark:from-dark-700 dark:to-dark-600'
+   }
 diff --git a/frontend/src/composables/useModelWhitelist.ts b/frontend/src/composables/useModelWhitelist.ts
-index e89e0ac..f67f81c 100644
+index e89e0ac..0c99664 100644
 --- a/frontend/src/composables/useModelWhitelist.ts
 +++ b/frontend/src/composables/useModelWhitelist.ts
-@@ -176,7 +176,19 @@ const mistralModels = [
+@@ -176,7 +176,20 @@ const mistralModels = [
    'mistral-small-latest', 'mistral-medium-latest', 'mistral-large-latest',
    'open-mistral-7b', 'open-mixtral-8x7b', 'open-mixtral-8x22b',
    'codestral-latest', 'codestral-mamba',
@@ -1180,21 +1392,24 @@ index e89e0ac..f67f81c 100644
 +  'open-mistral-nemo', 'voxtral-small-latest'
 +]
 +
++const mistralColor = 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400'
 +const mistralPresetMappings = [
-+  { label: 'claude-opus-4-6', from: 'claude-opus-4-6', to: 'mistral-large-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
-+  { label: 'claude-sonnet-4-6', from: 'claude-sonnet-4-6', to: 'mistral-large-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
-+  { label: 'claude-haiku-4-5', from: 'claude-haiku-4-5', to: 'mistral-small-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
-+  { label: 'gpt-5', from: 'gpt-5', to: 'mistral-large-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
-+  { label: 'gpt-5-mini', from: 'gpt-5-mini', to: 'mistral-small-latest', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' },
-+  { label: 'mistral-vibe-cli-latest', from: 'mistral-vibe-cli-latest', to: 'mistral-large-4', color: 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' }
++  { label: 'claude-opus-4-6', from: 'claude-opus-4-6', to: 'mistral-large-latest', color: mistralColor },
++  { label: 'claude-sonnet-4-6', from: 'claude-sonnet-4-6', to: 'mistral-large-latest', color: mistralColor },
++  { label: 'claude-haiku-4-5', from: 'claude-haiku-4-5', to: 'mistral-small-latest', color: mistralColor },
++  { label: 'gpt-5', from: 'gpt-5', to: 'mistral-large-latest', color: mistralColor },
++  { label: 'gpt-5-mini', from: 'gpt-5-mini', to: 'mistral-small-latest', color: mistralColor },
++  { label: 'mistral-vibe-cli-latest', from: 'mistral-vibe-cli-latest', to: 'mistral-large-4', color: mistralColor }
  ]
- 
+
  // Meta Llama
-@@ -591,6 +603,7 @@ export function getModelsByPlatform(platform: string): string[] {
- 
+@@ -591,6 +604,9 @@ export function getModelsByPlatform(platform: string): string[] {
+
  // 按平台获取预设映射
  export function getPresetMappingsByPlatform(platform: string) {
-+  if (platform === 'mistral') return mistralPresetMappings
++  if (platform === 'mistral') {
++    return mistralPresetMappings
++  }
    if (platform === 'openai') return openaiPresetMappings
    if (platform === 'gemini') return geminiPresetMappings
    if (platform === 'grok' || platform === 'xai') return grokPresetMappings
@@ -1210,7 +1425,7 @@ index 4c19b63..24d35cc 100644
 +  'ollama_cloud',
 +  'mistral'
  ]
- 
+
  describe('platform option catalogs', () => {
 @@ -61,11 +62,11 @@ describe('platform catalog with a newly registered platform', () => {
      expect(listPlatformIds()).toEqual(concretePlatforms)
@@ -1226,6 +1441,31 @@ index 4c19b63..24d35cc 100644
      ])
      expect(platformLabel('zhipu')).toBe('Zhipu GLM')
      expect(platformLabel('composite')).toBe('Composite')
+diff --git a/frontend/src/constants/channelMonitor.ts b/frontend/src/constants/channelMonitor.ts
+index 5b33910..e451fa5 100644
+--- a/frontend/src/constants/channelMonitor.ts
++++ b/frontend/src/constants/channelMonitor.ts
+@@ -20,6 +20,7 @@ export const PROVIDER_DEEPSEEK: Provider = 'deepseek'
+ export const PROVIDER_MINIMAX: Provider = 'minimax'
+ export const PROVIDER_OPENCODE_GO: Provider = 'opencode_go'
+ export const PROVIDER_OLLAMA_CLOUD: Provider = 'ollama_cloud'
++export const PROVIDER_MISTRAL: Provider = 'mistral'
+
+ export const DEFAULT_GROK_ENDPOINT = 'https://api.x.ai'
+ export const DEFAULT_GROK_MODEL = 'grok-4.5'
+@@ -53,10 +54,11 @@ export const PROVIDERS: readonly Provider[] = [
+   PROVIDER_MINIMAX,
+   PROVIDER_OPENCODE_GO,
+   PROVIDER_OLLAMA_CLOUD,
++  PROVIDER_MISTRAL,
+ ]
+
+ /** 仅支持配额模式（无探活 adapter）的 provider。 */
+-export const QUOTA_ONLY_PROVIDERS: readonly Provider[] = [PROVIDER_ANTIGRAVITY]
++export const QUOTA_ONLY_PROVIDERS: readonly Provider[] = [PROVIDER_ANTIGRAVITY, PROVIDER_MISTRAL]
+
+ export const CHECK_MODES: readonly CheckMode[] = [
+   CHECK_MODE_PROBE,
 diff --git a/frontend/src/constants/platformCatalog.builtin.json b/frontend/src/constants/platformCatalog.builtin.json
 index f5d2000..54c837d 100644
 --- a/frontend/src/constants/platformCatalog.builtin.json
@@ -1263,7 +1503,7 @@ index f5d2000..54c837d 100644
    ]
  }
 diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
-index fe4b213..b518336 100644
+index e4361ba..fbdd861 100644
 --- a/frontend/src/i18n/locales/en/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/en/admin/accounts.ts
 @@ -7,6 +7,31 @@ export default {
@@ -1298,8 +1538,43 @@ index fe4b213..b518336 100644
        refreshInterval15s: '15 seconds',
        refreshInterval30s: '30 seconds',
        autoRefreshCountdown: 'Auto refresh: {seconds}s',
+diff --git a/frontend/src/i18n/locales/en/dashboard.ts b/frontend/src/i18n/locales/en/dashboard.ts
+index 5f19eca..e7f9798 100644
+--- a/frontend/src/i18n/locales/en/dashboard.ts
++++ b/frontend/src/i18n/locales/en/dashboard.ts
+@@ -522,7 +522,8 @@ export default {
+       deepseek: 'DeepSeek',
+       minimax: 'MiniMax',
+       opencode_go: 'OpenCode',
+-      ollama_cloud: 'Ollama Cloud'
++      ollama_cloud: 'Ollama Cloud',
++      mistral: 'Mistral'
+     },
+     // Check modes (how a monitor performs its checks)
+     checkMode: {
+@@ -533,6 +534,9 @@ export default {
+     // Quota snapshot rendering (MonitorQuotaView, shared by admin + user views)
+     quota: {
+       unavailable: 'Quota unavailable',
++      noBudget: 'No budget',
++      paygOn: 'PayG on',
++      paygOff: 'PayG off',
+       windows: {
+         '5h': '5h',
+         '7d': '7d',
+@@ -542,7 +546,9 @@ export default {
+         monthly: 'Monthly',
+         daily: 'Daily',
+         '30d': '30d',
+-        total: 'Total'
++        total: 'Total',
++        vibe: 'Vibe',
++        api: 'API'
+       },
+       labels: {
+         requests: 'Requests',
 diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
-index b2c799b..d06101a 100644
+index f72afa9..c8e6018 100644
 --- a/frontend/src/i18n/locales/zh/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
 @@ -7,6 +7,31 @@ export default {
@@ -1334,13 +1609,48 @@ index b2c799b..d06101a 100644
        refreshInterval15s: '15 秒',
        refreshInterval30s: '30 秒',
        autoRefreshCountdown: '自动刷新：{seconds}s',
+diff --git a/frontend/src/i18n/locales/zh/dashboard.ts b/frontend/src/i18n/locales/zh/dashboard.ts
+index bd8741f..c3e2d02 100644
+--- a/frontend/src/i18n/locales/zh/dashboard.ts
++++ b/frontend/src/i18n/locales/zh/dashboard.ts
+@@ -527,7 +527,8 @@ export default {
+       deepseek: 'DeepSeek',
+       minimax: 'MiniMax',
+       opencode_go: 'OpenCode',
+-      ollama_cloud: 'Ollama Cloud'
++      ollama_cloud: 'Ollama Cloud',
++      mistral: 'Mistral'
+     },
+     // 检查模式（监控条目的工作方式）
+     checkMode: {
+@@ -538,6 +539,9 @@ export default {
+     // 配额快照展示（MonitorQuotaView，管理端与用户端共用）
+     quota: {
+       unavailable: '配额信息不可用',
++      noBudget: '无固定预算',
++      paygOn: '按量开启',
++      paygOff: '按量关闭',
+       windows: {
+         '5h': '5 小时',
+         '7d': '7 天',
+@@ -547,7 +551,9 @@ export default {
+         monthly: '月',
+         daily: '日',
+         '30d': '30 天',
+-        total: '总量'
++        total: '总量',
++        vibe: 'Vibe',
++        api: 'API'
+       },
+       labels: {
+         requests: '请求',
 diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
 index 5a5dae6..0c4a571 100644
 --- a/frontend/src/types/index.ts
 +++ b/frontend/src/types/index.ts
 @@ -948,7 +948,7 @@ export interface UpdateGroupRequest {
  // ==================== Account & Proxy Types ====================
- 
+
  /** 前端内置专属界面（图标、配色、表单等）的平台。 */
 -export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'ollama_cloud'
 +export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'ollama_cloud' | 'mistral'
@@ -1483,3 +1793,21 @@ index 94c14f9..8c7cab5 100644
      p === 'kimi' ||
      p === 'zhipu' ||
      p === 'deepseek' ||
+diff --git a/frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts b/frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts
+index 3ffdc00..8e32973 100644
+--- a/frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts
++++ b/frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts
+@@ -100,10 +100,10 @@ describe('channel monitor Grok provider', () => {
+     await flushPromises()
+
+     expect(PROVIDERS).toContain(PROVIDER_GROK)
+-    // Provider grid mirrors the full backend oneof list (migration 239 CHECK):
++    // The grid shows all 12 providers:
+     // openai/anthropic/gemini/grok/antigravity/kimi/zhipu/deepseek/minimax/
+-    // opencode_go/ollama_cloud.
++    // opencode_go/ollama_cloud/mistral.
+     const providerButtons = wrapper.findAll('[data-testid^="monitor-provider-"]')
+-    expect(providerButtons).toHaveLength(11)
++    expect(providerButtons).toHaveLength(12)
+     expect(providerButtons[0].element.parentElement?.className).toContain('grid-cols-2')
+     expect(providerButtons[0].element.parentElement?.className).toContain('sm:grid-cols-4')

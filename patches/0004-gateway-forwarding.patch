@@ -1,8 +1,8 @@
 diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
-index fca729f..f44d405 100644
+index 6609716..7dd40cb 100644
 --- a/backend/internal/handler/openai_gateway_handler.go
 +++ b/backend/internal/handler/openai_gateway_handler.go
-@@ -3216,7 +3216,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3293,7 +3293,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  	subscription, _ := middleware2.GetSubscriptionFromContext(c)
  	requestPlatform := openAICompatibleRequestPlatform(ctx, apiKey)
  	requiredTransport := service.OpenAIUpstreamTransportResponsesWebsocketV2Ingress
@@ -12,10 +12,10 @@ index fca729f..f44d405 100644
  	}
  	if err := h.billingCacheService.CheckBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
-index 319131c..0c94411 100644
+index e8aed78..e004bbe 100644
 --- a/backend/internal/service/account_test_service.go
 +++ b/backend/internal/service/account_test_service.go
-@@ -393,6 +393,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
+@@ -432,6 +432,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
  	if account.IsOllamaCloud() {
  		return s.testOllamaCloudAccountConnection(c, account, modelID, prompt)
  	}
@@ -27,10 +27,10 @@ index 319131c..0c94411 100644
  	if account.RoutesProtocolByInbound() {
 diff --git a/backend/internal/service/mistral_acp.go b/backend/internal/service/mistral_acp.go
 new file mode 100644
-index 0000000..b7b3406
+index 0000000..7f4be10
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp.go
-@@ -0,0 +1,981 @@
+@@ -0,0 +1,1149 @@
 +package service
 +
 +import (
@@ -70,12 +70,139 @@ index 0000000..b7b3406
 +	errMistralRequiredToolMissing = errors.New("Mistral turn ended without the required tool call")
 +)
 +
++// mistralModelMetadata returns the synced upstream metadata for model, if the
++// admin has synced the account's model catalog.
++func mistralModelMetadata(account *Account, model string) (UpstreamModelMetadata, bool) {
++	return account.GetUpstreamModelMetadata(strings.TrimPrefix(model, "mistral/"))
++}
++
++var mistralEffortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
++
++// mistralCoerceEffort maps a requested reasoning effort onto the levels that
++// the synced metadata declares. ok=false means the field must be removed.
++// Without metadata the effort passes through unchanged.
++func mistralCoerceEffort(meta UpstreamModelMetadata, known bool, effort string) (string, bool) {
++	effort = strings.ToLower(strings.TrimSpace(effort))
++	if !known || effort == "" {
++		return effort, effort != ""
++	}
++	if meta.Reasoning != nil && !*meta.Reasoning {
++		return "", false
++	}
++	levels := meta.SupportedReasoningLevels
++	if len(levels) == 0 || slices.Contains(levels, effort) {
++		return effort, true
++	}
++	want := slices.Index(mistralEffortOrder, effort)
++	if want < 0 {
++		return "", false
++	}
++	best, bestDistance := "", len(mistralEffortOrder)
++	for _, level := range levels {
++		if rank := slices.Index(mistralEffortOrder, level); rank >= 0 {
++			if distance := max(rank-want, want-rank); distance < bestDistance {
++				best, bestDistance = level, distance
++			}
++		}
++	}
++	return best, best != ""
++}
++
++// mistralRequestState is shared by every hop of one Mistral forward, so that
++// usage, first-token time, and fallback decisions survive lane changes.
++type mistralRequestState struct {
++	mu                    sync.Mutex
++	started               time.Time
++	turn                  acpTurnResult
++	firstTokenMs          *int
++	model                 string
++	upstreamModel         string
++	usedACP               bool
++	returnedHTTPError     bool
++	accountTest           bool
++	retry, walletFallback bool
++}
++
++func (s *mistralRequestState) claimRetry() bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.retry {
++		return false
++	}
++	s.retry = true
++	return true
++}
++
++func (s *mistralRequestState) recordFirstToken(milliseconds int) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.firstTokenMs == nil {
++		s.firstTokenMs = &milliseconds
++	}
++}
++
++func withMistralRequestState(ctx context.Context, state *mistralRequestState) context.Context {
++	return context.WithValue(ctx, (*mistralRequestState)(nil), state)
++}
++
++func ensureMistralRequestState(ctx context.Context, body []byte) (context.Context, *mistralRequestState) {
++	if state, ok := ctx.Value((*mistralRequestState)(nil)).(*mistralRequestState); ok {
++		return ctx, state
++	}
++	state := &mistralRequestState{started: time.Now(), model: gjson.GetBytes(body, "model").String()}
++	return withMistralRequestState(ctx, state), state
++}
++
++func validateMistralResponsesHistory(body []byte) error {
++	prev := gjson.GetBytes(body, "previous_response_id")
++	if !prev.Exists() || prev.Type == gjson.Null || (prev.Type == gjson.String && strings.TrimSpace(prev.String()) == "") {
++		return nil
++	}
++	return errors.New("Mistral requires complete response history")
++}
++
++// mistralClientInputError marks request validation errors that must become
++// HTTP 400 invalid_request_error replies instead of upstream failures.
++type mistralClientInputError struct{ err error }
++
++func (e *mistralClientInputError) Error() string { return e.err.Error() }
++func (e *mistralClientInputError) Unwrap() error { return e.err }
++
++func mistralClientError(format string, args ...any) error {
++	return &mistralClientInputError{err: fmt.Errorf(format, args...)}
++}
++
++// mistralErrorResponse builds a local OpenAI-style JSON error response.
++func mistralErrorResponse(status int, headers http.Header, errType string, code int, message string) *http.Response {
++	body := map[string]any{"message": message}
++	if errType != "" {
++		body["type"] = errType
++	}
++	if code != 0 {
++		body["code"] = code
++	}
++	raw, _ := json.Marshal(map[string]any{"error": body})
++	header := make(http.Header)
++	if headers != nil {
++		header = headers.Clone()
++	}
++	for _, key := range []string{"Content-Length", "Content-Encoding", "Location"} {
++		header.Del(key)
++	}
++	header.Set("Content-Type", "application/json")
++	return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(raw))}
++}
++
++func mistralClientErrorResponse(account *Account, message string) *http.Response {
++	return mistralErrorResponse(http.StatusBadRequest, nil, "invalid_request_error", 0, redactMistralText(account, message))
++}
++
 +// mistralRuntime holds the lazily started vibe-acp manager of one gateway.
 +type mistralRuntime struct {
 +	mu      sync.Mutex
 +	manager *mistralACPManager
 +	ready   chan struct{}
-+	err     error
++	result  func() (*mistralACPManager, error)
 +	cancel  context.CancelFunc
 +	closed  bool
 +}
@@ -94,32 +221,33 @@ index 0000000..b7b3406
 +		return rt.manager, nil
 +	}
 +	if rt.ready == nil {
-+		ready := make(chan struct{})
++		done := make(chan struct{})
 +		runtimeCtx, cancel := context.WithCancel(context.Background())
-+		rt.ready, rt.cancel = ready, cancel
++		var mgr *mistralACPManager
++		var err error
++		rt.ready, rt.cancel = done, cancel
++		rt.result = func() (*mistralACPManager, error) { return mgr, err }
 +		go func() {
-+			manager, err := newMistralACPManager(runtimeCtx, mistralDataDir(s.cfg), sysutil.MemoryLimitBytes(), s.httpUpstream)
-+			var closeManager *mistralACPManager
++			mgr, err = newMistralACPManager(runtimeCtx, mistralACPRootDir(s.cfg), sysutil.MemoryLimitBytes(), s.httpUpstream)
 +			rt.mu.Lock()
-+			if rt.closed && err == nil {
-+				err = errors.New("Mistral runtime is closed")
-+				closeManager, manager = manager, nil
++			if rt.closed && mgr != nil {
++				rt.mu.Unlock()
++				closeCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
++				_ = mgr.close(closeCtx)
++				stop()
++				mgr, err = nil, errors.New("Mistral runtime is closed")
++				rt.mu.Lock()
 +			}
-+			rt.manager, rt.err = manager, err
++			rt.manager = mgr
++			close(done)
++			rt.ready, rt.result, rt.cancel = nil, nil, nil
++			rt.mu.Unlock()
 +			if err != nil {
-+				rt.manager, rt.ready = nil, nil
 +				cancel()
 +			}
-+			rt.mu.Unlock()
-+			if closeManager != nil {
-+				closeCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
-+				_ = closeManager.close(closeCtx)
-+				stop()
-+			}
-+			close(ready)
 +		}()
 +	}
-+	ready := rt.ready
++	ready, result := rt.ready, rt.result
 +	rt.mu.Unlock()
 +	select {
 +	case <-ctx.Done():
@@ -128,7 +256,10 @@ index 0000000..b7b3406
 +	}
 +	rt.mu.Lock()
 +	defer rt.mu.Unlock()
-+	return rt.manager, rt.err
++	if rt.closed {
++		return nil, errors.New("Mistral runtime is closed")
++	}
++	return result()
 +}
 +
 +// closeMistralRuntime stops the vibe-acp manager during gateway shutdown.
@@ -162,15 +293,20 @@ index 0000000..b7b3406
 +// function that folds ACP usage and attempts into the forward result.
 +func (s *OpenAIGatewayService) beginMistralForward(ctx context.Context, c *gin.Context, account *Account, started time.Time, model string, result **OpenAIForwardResult, forwardErr *error) (context.Context, func()) {
 +	state := &mistralRequestState{started: started, model: model}
-+	return withMistralRequestState(ctx, state), func() { s.finalizeMistralForward(state, c, account, result, forwardErr) }
-+}
-+
-+// forwardMistralChatCompletions wraps forwardAsChatCompletions with the
-+// Mistral request state.
-+func (s *OpenAIGatewayService) forwardMistralChatCompletions(ctx context.Context, c *gin.Context, account *Account, body []byte, promptCacheKey, defaultMappedModel string) (result *OpenAIForwardResult, err error) {
-+	ctx, finish := s.beginMistralForward(ctx, c, account, time.Now(), gjson.GetBytes(body, "model").String(), &result, &err)
-+	defer finish()
-+	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
++	errSlot := new(*mistralUpstreamError)
++	key := (**mistralUpstreamError)(nil)
++	ctx = context.WithValue(withMistralRequestState(ctx, state), key, errSlot)
++	var original *http.Request
++	if c != nil && c.Request != nil {
++		original = c.Request
++		c.Request = original.WithContext(context.WithValue(original.Context(), key, errSlot))
++	}
++	return ctx, func() {
++		if original != nil {
++			c.Request = original
++		}
++		s.finalizeMistralForward(state, c, account, result, forwardErr)
++	}
 +}
 +
 +func escapeMistralHistoryTags(value string) string {
@@ -184,18 +320,19 @@ index 0000000..b7b3406
 +		return "auto", "", nil
 +	}
 +	choice := gjson.ParseBytes(raw)
-+	if choice.Type != gjson.String && !choice.IsObject() {
++	object := choice.IsObject()
++	if choice.Type != gjson.String && !object {
 +		return "", "", mistralClientError("invalid Mistral ACP tool_choice")
 +	}
 +	kind := choice.String()
-+	if choice.IsObject() {
++	if object {
 +		kind = choice.Get("type").String()
 +	}
 +	switch kind {
 +	case "auto":
 +		return "auto", "", nil
 +	case "":
-+		if choice.IsObject() {
++		if object {
 +			return "", "", mistralClientError("invalid Mistral ACP tool_choice")
 +		}
 +		return "auto", "", nil
@@ -205,7 +342,7 @@ index 0000000..b7b3406
 +		return "required", "", nil
 +	case "function", "tool":
 +		forced := firstNonEmpty(strings.TrimSpace(choice.Get("function.name").String()), strings.TrimSpace(choice.Get("name").String()))
-+		if !choice.IsObject() {
++		if !object {
 +			return "", "", mistralClientError("Mistral ACP does not support tool_choice %s", kind)
 +		}
 +		if forced == "" {
@@ -227,6 +364,7 @@ index 0000000..b7b3406
 +	format, _ := mistralField[struct {
 +		Type string `json:"type"`
 +	}](req.fields, "response_format")
++	model, _ := mistralField[string](req.fields, "model")
 +	switch {
 +	case bodyLen > 16<<20:
 +		return turn, mistralClientError("Mistral ACP prompt exceeds 15 MiB")
@@ -238,7 +376,7 @@ index 0000000..b7b3406
 +		return turn, mistralClientError("Mistral ACP does not support response_format %s", format.Type)
 +	case int(n) > 1:
 +		return turn, mistralClientError("Mistral ACP supports one completion")
-+	case req.model == "":
++	case strings.TrimSpace(model) == "":
 +		return turn, mistralClientError("Mistral ACP requires a model")
 +	}
 +	toolMode, forcedTool, err := mistralACPToolChoice(req.fields["tool_choice"])
@@ -293,11 +431,9 @@ index 0000000..b7b3406
 +		turn.toolChoice = "tool:" + forcedTool
 +	}
 +
-+	type historyEntry struct {
-+		role, toolCallID, text string
-+		rawCalls               json.RawMessage
-+	}
-+	var history []historyEntry
++	messages := req.messages
++	var historyCount int
++	var singleUser *string
 +	var imageURLs []string
 +	digest := sha256.New()
 +	resumeIndex, resumeCount := -1, 0
@@ -329,7 +465,7 @@ index 0000000..b7b3406
 +				resumeIndex, resumeCount, resumePrefix, resumeCalls = index, 0, hex.EncodeToString(digest.Sum(nil)), calls
 +				resumeResults = make(map[string]json.RawMessage, len(calls))
 +				for _, call := range calls {
-+					resumeResults[call.ID] = nil
++					resumeResults[call.id] = nil
 +				}
 +			} else {
 +				resetResume()
@@ -359,11 +495,10 @@ index 0000000..b7b3406
 +				resumeCount++
 +			}
 +		}
-+		var historyCalls json.RawMessage
-+		if rawCalls != nil {
-+			historyCalls = message.ToolCalls
++		historyCount++
++		if historyCount == 1 && message.Role == "user" {
++			singleUser = &text
 +		}
-+		history = append(history, historyEntry{role: message.Role, toolCallID: message.ToolCallID, text: text, rawCalls: historyCalls})
 +		imageURLs = append(imageURLs, images...)
 +	}
 +	if len(turn.tools) == 0 {
@@ -372,19 +507,24 @@ index 0000000..b7b3406
 +	systemLen := len(turn.system)
 +	turn.buildColdPrompt = func(buildCtx context.Context) ([]json.RawMessage, error) {
 +		text := ""
-+		if len(history) == 1 && history[0].role == "user" {
-+			text = history[0].text
++		if historyCount == 1 && singleUser != nil {
++			text = *singleUser
 +		} else {
 +			var b strings.Builder
 +			b.WriteString("<conversation_history>\n")
-+			for _, entry := range history {
-+				fmt.Fprintf(&b, "<message role=%q", entry.role)
-+				if entry.toolCallID != "" {
-+					fmt.Fprintf(&b, " tool_call_id=%q", entry.toolCallID)
++			for _, message := range messages {
++				if message.Role == "system" || message.Role == "developer" {
++					continue
 +				}
-+				b.WriteString(">\n" + escapeMistralHistoryTags(entry.text))
-+				if entry.rawCalls != nil {
-+					b.WriteString("\n<tool_calls>" + escapeMistralHistoryTags(string(entry.rawCalls)) + "</tool_calls>")
++				_, content, _ := normalizeMistralContent(message.Content)
++
++				fmt.Fprintf(&b, "<message role=%q", message.Role)
++				if message.ToolCallID != "" {
++					fmt.Fprintf(&b, " tool_call_id=%q", message.ToolCallID)
++				}
++				b.WriteString(">\n" + escapeMistralHistoryTags(content))
++				if calls, _, _ := normalizeMistralToolCalls(message.ToolCalls); calls != nil {
++					b.WriteString("\n<tool_calls>" + escapeMistralHistoryTags(string(message.ToolCalls)) + "</tool_calls>")
 +				}
 +				b.WriteString("\n</message>\n")
 +			}
@@ -492,7 +632,7 @@ index 0000000..b7b3406
 +			return rawCalls, nil, false
 +		}
 +		seen[id] = true
-+		calls = append(calls, acpToolCall{ID: id, Name: name, Arguments: arguments})
++		calls = append(calls, acpToolCall{id: id, name: name, arguments: arguments})
 +	}
 +	return rawCalls, calls, true
 +}
@@ -584,7 +724,7 @@ index 0000000..b7b3406
 +func mistralToolCallsJSON(calls []acpToolCall, stream bool) []map[string]any {
 +	out := make([]map[string]any, 0, len(calls))
 +	for i, call := range calls {
-+		value := map[string]any{"id": call.ID, "type": "function", "function": map[string]any{"name": call.Name, "arguments": string(call.Arguments)}}
++		value := map[string]any{"id": call.id, "type": "function", "function": map[string]any{"name": call.name, "arguments": string(call.arguments)}}
 +		if stream {
 +			value["index"] = i
 +		}
@@ -630,8 +770,8 @@ index 0000000..b7b3406
 +	}
 +	last := ""
 +	for i := len(result.attempts) - 1; i >= 0; i-- {
-+		if status := result.attempts[i].StatusCode; status >= 200 && status < 300 {
-+			last = result.attempts[i].FinishReason
++		if status := result.attempts[i].statusCode; status >= 200 && status < 300 {
++			last = result.attempts[i].finishReason
 +			break
 +		}
 +	}
@@ -644,21 +784,21 @@ index 0000000..b7b3406
 +	return "stop"
 +}
 +
-+func (s *OpenAIGatewayService) forwardViaMistralACP(ctx context.Context, account *Account, state *mistralRequestState, req *mistralChatRequest, bodyLen int, targetURL, bearerToken string, stream bool, preparedHeaders http.Header) (*http.Response, error) {
++func (s *OpenAIGatewayService) forwardViaMistralACP(ctx context.Context, account *Account, state *mistralRequestState, req *mistralChatRequest, bodyLen int, targetURL, bearerToken string, stream bool, preparedHeaders http.Header) (*http.Response, *mistralUpstreamError, error) {
 +	turn, err := s.buildMistralACPTurn(ctx, account, req, bodyLen)
 +	if err != nil {
 +		if ctx.Err() != nil {
-+			return nil, ctx.Err()
++			return nil, nil, ctx.Err()
 +		}
-+		return mistralClientErrorResponse(account, err.Error()), nil
++		return mistralClientErrorResponse(account, err.Error()), nil, nil
 +	}
 +	manager, err := s.mistralACPRuntime(ctx)
 +	if err != nil {
-+		return nil, err
++		return nil, nil, err
 +	}
 +	if turn.targetURL = strings.TrimSpace(targetURL); turn.targetURL == "" {
 +		if turn.targetURL, err = s.rawChatCompletionsURL(account); err != nil {
-+			return nil, err
++			return nil, nil, err
 +		}
 +	}
 +	turn.apiKey = firstNonEmpty(strings.TrimSpace(bearerToken), account.GetCredential("api_key"))
@@ -669,14 +809,23 @@ index 0000000..b7b3406
 +	account.ApplyHeaderOverrides(ctx, turn.headers)
 +	turn.configHash = mistralACPConfigHash(turn)
 +	started := state.started
-+	turnCtx, cancel := context.WithCancel(ctx)
-+	reader, writer := io.Pipe()
-+	ready, done := make(chan error, 1), make(chan struct{})
-+	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: &mistralACPBody{PipeReader: reader, cancel: cancel, done: done}, ContentLength: -1}
-+	go func() {
-+		defer close(done)
++	var writer *io.PipeWriter
++	var ready chan error
++	produce := func(turnCtx context.Context, turn *acpTurn) ([]byte, error) {
 +		requireTool := turn.toolChoice != ""
-+		var readyOnce sync.Once
++		first := true
++		sendReady := func(err error) {
++			if ready != nil {
++				ready <- err
++				ready = nil
++			}
++		}
++		recordFirst := func() {
++			if first {
++				state.recordFirstToken(int(time.Since(started).Milliseconds()))
++				first = false
++			}
++		}
 +		var text, reasoning strings.Builder
 +		var toolSeen bool
 +		var pending []map[string]any
@@ -689,8 +838,8 @@ index 0000000..b7b3406
 +			return err
 +		}
 +		writeDelta := func(emitCtx context.Context, delta map[string]any) error {
-+			state.recordFirstToken(int(time.Since(started).Milliseconds()))
-+			readyOnce.Do(func() { ready <- nil })
++			recordFirst()
++			sendReady(nil)
 +			stop := context.AfterFunc(emitCtx, func() {
 +				// Report caller cancellation as such; internal aborts are interruptions.
 +				err := errMistralStreamInterrupted
@@ -719,10 +868,14 @@ index 0000000..b7b3406
 +			delta := map[string]any{}
 +			switch kind {
 +			case "text":
-+				text.WriteString(chunk)
++				if !stream {
++					text.WriteString(chunk)
++				}
 +				delta["content"] = chunk
 +			case "reasoning":
-+				reasoning.WriteString(chunk)
++				if !stream {
++					reasoning.WriteString(chunk)
++				}
 +				delta["reasoning_content"] = chunk
 +			case "tools":
 +				toolSeen = true
@@ -739,7 +892,7 @@ index 0000000..b7b3406
 +				return nil
 +			}
 +			if !stream {
-+				state.recordFirstToken(int(time.Since(started).Milliseconds()))
++				recordFirst()
 +				return nil
 +			}
 +			if kind == "tools" {
@@ -760,8 +913,7 @@ index 0000000..b7b3406
 +		state.mu.Lock()
 +		state.usedACP, state.turn, state.upstreamModel = true, result, turn.model
 +		if result.measured() {
-+			state.retry.Store(true)
-+			state.walletFallback.Store(true)
++			state.retry, state.walletFallback = true, true
 +		}
 +		state.mu.Unlock()
 +		fields := []zap.Field{zap.Int64("account_id", account.ID), zap.String("model", turn.model), zap.String("request_id", result.requestID),
@@ -769,9 +921,11 @@ index 0000000..b7b3406
 +		if turnErr != nil {
 +			safeErr := mistralSafeTurnError(account, turnErr)
 +			logger.L().Warn("Mistral ACP turn failed", append(fields, zap.Error(safeErr))...)
-+			writer.CloseWithError(safeErr)
-+			readyOnce.Do(func() { ready <- turnErr })
-+			return
++			if stream {
++				writer.CloseWithError(safeErr)
++				sendReady(turnErr)
++			}
++			return nil, turnErr
 +		}
 +		finish := mistralACPFinishReason(result)
 +		logger.L().Debug("Mistral ACP turn completed", append(fields, zap.String("finish_reason", finish))...)
@@ -780,8 +934,8 @@ index 0000000..b7b3406
 +			// Report the last measured attempt. Billing keeps the sum of all attempts.
 +			u := result.usage
 +			for i := len(result.attempts) - 1; i >= 0; i-- {
-+				if a := result.attempts[i]; a.StatusCode >= 200 && a.StatusCode < 300 && a.UsageKnown {
-+					u = a.Usage
++				if a := result.attempts[i]; a.statusCode >= 200 && a.statusCode < 300 && a.usageKnown {
++					u = a.usage
 +					break
 +				}
 +			}
@@ -791,43 +945,54 @@ index 0000000..b7b3406
 +				"prompt_tokens_details": map[string]any{"cached_tokens": u.CacheReadInputTokens},
 +			}
 +		}
-+		readyOnce.Do(func() { ready <- nil })
-+		var writeErr error
 +		if stream {
-+			writeErr = writeSSE(mistralChatEnvelope(turn.requestID, "chat.completion.chunk", started.Unix(), turn.model, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}, usage))
++			sendReady(nil)
++			writeErr := writeSSE(mistralChatEnvelope(turn.requestID, "chat.completion.chunk", started.Unix(), turn.model, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}, usage))
 +			if writeErr == nil {
 +				_, writeErr = io.WriteString(writer, "data: [DONE]\n\n")
 +			}
-+		} else {
-+			message := map[string]any{"role": "assistant", "content": text.String()}
-+			if reasoning.Len() > 0 {
-+				message["reasoning_content"] = reasoning.String()
-+			}
-+			if result.toolCalls != nil {
-+				message["tool_calls"] = mistralToolCallsJSON(result.toolCalls, false)
-+				if text.Len() == 0 {
-+					message["content"] = nil
-+				}
-+			}
-+			var raw []byte
-+			if raw, writeErr = json.Marshal(mistralChatEnvelope(turn.requestID, "chat.completion", started.Unix(), turn.model, map[string]any{"index": 0, "message": message, "finish_reason": finish}, usage)); writeErr == nil {
-+				_, writeErr = writer.Write(raw)
++			writer.CloseWithError(writeErr)
++			return nil, writeErr
++		}
++		message := map[string]any{"role": "assistant", "content": text.String()}
++		if reasoning.Len() > 0 {
++			message["reasoning_content"] = reasoning.String()
++		}
++		if result.toolCalls != nil {
++			message["tool_calls"] = mistralToolCallsJSON(result.toolCalls, false)
++			if text.Len() == 0 {
++				message["content"] = nil
 +			}
 +		}
-+		writer.CloseWithError(writeErr)
++		return json.Marshal(mistralChatEnvelope(turn.requestID, "chat.completion", started.Unix(), turn.model, map[string]any{"index": 0, "message": message, "finish_reason": finish}, usage))
++	}
++	if !stream {
++		raw, err := produce(ctx, &turn)
++		if err != nil {
++			return s.mistralACPErrorResponse(ctx, account, state, err)
++		}
++		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(raw)), ContentLength: -1}, nil, nil
++	}
++	turnCtx, cancel := context.WithCancel(ctx)
++	reader, pw := io.Pipe()
++	writer = pw
++	ready = make(chan error, 1)
++	startedStream := ready
++	done := make(chan struct{})
++	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: &mistralACPBody{PipeReader: reader, cancel: cancel, done: done}, ContentLength: -1}
++	go func() {
++		defer close(done)
++		_, _ = produce(turnCtx, &turn)
 +	}()
 +	var firstErr error
 +	select {
 +	case <-ctx.Done():
 +		response.Body.Close()
-+		return nil, ctx.Err()
-+	case firstErr = <-ready:
++		return nil, nil, ctx.Err()
++	case firstErr = <-startedStream:
 +	}
 +	if firstErr == nil {
-+		if !stream {
-+			response.Header.Set("Content-Type", "application/json")
-+		}
-+		return response, nil
++		return response, nil, nil
 +	}
 +	response.Body.Close()
 +	return s.mistralACPErrorResponse(ctx, account, state, firstErr)
@@ -835,25 +1000,20 @@ index 0000000..b7b3406
 +
 +// mistralACPErrorResponse turns a turn failure that happened before any
 +// output into a local response, a failover error, or a plain error.
-+func (s *OpenAIGatewayService) mistralACPErrorResponse(ctx context.Context, account *Account, state *mistralRequestState, firstErr error) (*http.Response, error) {
++func (s *OpenAIGatewayService) mistralACPErrorResponse(ctx context.Context, account *Account, state *mistralRequestState, firstErr error) (*http.Response, *mistralUpstreamError, error) {
 +	var clientErr *mistralClientInputError
 +	if errors.As(firstErr, &clientErr) {
 +		if ctx.Err() != nil {
-+			return nil, ctx.Err()
++			return nil, nil, ctx.Err()
 +		}
-+		return mistralClientErrorResponse(account, clientErr.Error()), nil
++		return mistralClientErrorResponse(account, clientErr.Error()), nil, nil
 +	}
 +	if errors.Is(firstErr, errACPBusy) {
 +		const busy = "Mistral Vibe ACP runtime capacity is busy, please retry later."
 +		raw, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "server_error", "code": "server_is_overloaded", "message": busy}})
-+		return nil, &UpstreamFailoverError{StatusCode: 529, ResponseBody: raw, ResponseHeaders: http.Header{"Content-Type": {"application/json"}},
++		return nil, nil, &UpstreamFailoverError{StatusCode: 529, ResponseBody: raw, ResponseHeaders: http.Header{"Content-Type": {"application/json"}},
 +			Stage: GatewayFailureStageRequestCompatibility, Reason: "mistral_acp_busy", NextAccountAction: NextAccountStop,
 +			RequestScopedTransient: true, ClientStatusCode: http.StatusServiceUnavailable, ClientMessage: busy}
-+	}
-+	markReturned := func() {
-+		state.mu.Lock()
-+		state.returnedHTTPError = true
-+		state.mu.Unlock()
 +	}
 +	state.mu.Lock()
 +	attempts := state.turn.attempts
@@ -862,24 +1022,22 @@ index 0000000..b7b3406
 +	if n := len(attempts); n > 0 {
 +		last := attempts[n-1]
 +		switch {
-+		case last.StatusCode == 0 && last.ErrorMessage != "":
-+			// A transport failure may retry on the same account only before
-+			// any billable usage was measured.
-+			raw, _ := json.Marshal(map[string]any{"error": map[string]any{"message": last.ErrorMessage}})
-+			return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, ResponseBody: raw, ResponseHeaders: http.Header{"Content-Type": {"application/json"}},
++		case last.statusCode == 0 && last.classified != nil && last.classified.message != "":
++			raw, _ := json.Marshal(map[string]any{"error": map[string]any{"message": last.classified.message}})
++			return nil, nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, ResponseBody: raw, ResponseHeaders: http.Header{"Content-Type": {"application/json"}},
 +				RetryableOnSameAccount: !measured, Stage: GatewayFailureStageInference, Scope: GatewayFailureScopeProvider, Reason: "mistral_acp_transport",
 +				NextAccountAction: NextAccountRetry, ClientStatusCode: http.StatusBadGateway, ClientMessage: "Mistral upstream connection failed"}
-+		case last.StatusCode >= 400:
-+			markReturned()
-+			return mistralErrorResponse(last.StatusCode, last.Headers, "", last.ProviderCode, firstNonEmpty(last.ErrorMessage, "Mistral upstream rejected the request")), nil
++		case last.statusCode >= 400 && last.classified != nil:
++			state.returnedHTTPError = true
++			return mistralErrorResponse(last.statusCode, last.headers, "", last.classified.providerCode, last.classified.message), last.classified, nil
 +		}
 +	}
 +	var rpc *acpRPCError
 +	if errors.As(firstErr, &rpc) {
 +		switch rpc.Code {
 +		case -31004, -31005, -31007, -31008, -32600, -32602:
-+			markReturned()
-+			return mistralClientErrorResponse(account, firstNonEmpty(strings.TrimSpace(rpc.Message), "Mistral ACP rejected the invalid request")), nil
++			state.returnedHTTPError = true
++			return mistralClientErrorResponse(account, firstNonEmpty(strings.TrimSpace(rpc.Message), "Mistral ACP rejected the invalid request")), nil, nil
 +		case -31001:
 +			status, code, headers := http.StatusTooManyRequests, 0, http.Header{}
 +			if gjson.GetBytes(rpc.Data, "reason").String() == "usage_limit" {
@@ -893,14 +1051,18 @@ index 0000000..b7b3406
 +					headers.Set("Retry-After", strconv.FormatInt(secs, 10))
 +				}
 +			}
-+			markReturned()
-+			return mistralErrorResponse(status, headers, "", code, "Mistral ACP rejected the request"), nil
++			state.returnedHTTPError = true
++			classified := &mistralUpstreamError{httpStatus: status, providerCode: code, message: "Mistral ACP rejected the request"}
++			if code == 2304 {
++				classified.scope = "vibe"
++			}
++			return mistralErrorResponse(status, headers, "", code, classified.message), classified, nil
 +		case -32000:
-+			markReturned()
-+			return mistralErrorResponse(http.StatusUnauthorized, nil, "", 0, "Mistral ACP rejected the request"), nil
++			state.returnedHTTPError = true
++			return mistralErrorResponse(http.StatusUnauthorized, nil, "", 0, "Mistral ACP rejected the request"), nil, nil
 +		}
 +	}
-+	return nil, mistralSafeTurnError(account, firstErr)
++	return nil, nil, mistralSafeTurnError(account, firstErr)
 +}
 +
 +// mistralSafeTurnError keeps sentinel errors intact and redacts all others.
@@ -926,7 +1088,7 @@ index 0000000..b7b3406
 +// intermediate upstream failures into the forward result.
 +func (s *OpenAIGatewayService) finalizeMistralForward(state *mistralRequestState, c *gin.Context, account *Account, result **OpenAIForwardResult, forwardErr *error) {
 +	state.mu.Lock()
-+	usedACP, returnedHTTPError, turn, upstreamModel, firstTokenMs := state.usedACP, state.returnedHTTPError, state.turn, state.upstreamModel, state.firstTokenMs
++	usedACP, turn, upstreamModel, firstTokenMs := state.usedACP, state.turn, state.upstreamModel, state.firstTokenMs
 +	state.mu.Unlock()
 +	if !usedACP {
 +		return
@@ -963,20 +1125,20 @@ index 0000000..b7b3406
 +		out.UpstreamModel = firstNonEmpty(upstreamModel, out.UpstreamModel)
 +	}
 +	for i, attempt := range turn.attempts {
-+		out.UpstreamResponseModel = firstNonEmpty(attempt.ReportedModel, out.UpstreamResponseModel)
-+		out.UpstreamEndpoint = firstNonEmpty(attempt.Endpoint, out.UpstreamEndpoint)
++		out.UpstreamResponseModel = firstNonEmpty(attempt.reportedModel, out.UpstreamResponseModel)
++		out.UpstreamEndpoint = firstNonEmpty(attempt.endpoint, out.UpstreamEndpoint)
 +		if !preserveResponseID {
-+			out.RequestID = firstNonEmpty(attempt.RequestID, out.RequestID)
++			out.RequestID = firstNonEmpty(attempt.requestID, out.RequestID)
 +		}
-+		out.UpstreamHeaders = attempt.Headers
++		out.UpstreamHeaders = attempt.headers
 +		// A final non-200 attempt returned as an HTTP response already emits
 +		// its Ops event in the shared failover path.
-+		if attempt.StatusCode != http.StatusOK && attempt.StatusCode != 0 && !(i == len(turn.attempts)-1 && returnedHTTPError) {
++		if attempt.statusCode != http.StatusOK && attempt.statusCode != 0 && !(i == len(turn.attempts)-1 && state.returnedHTTPError) {
 +			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 +				Platform: PlatformMistral, AccountID: account.ID, AccountName: account.Name,
 +				ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
-+				UpstreamStatusCode: attempt.StatusCode, UpstreamRequestID: attempt.RequestID, Kind: "http_error",
-+				Message: firstNonEmpty(attempt.ErrorMessage, "Mistral upstream rejected the request"),
++				UpstreamStatusCode: attempt.statusCode, UpstreamRequestID: attempt.requestID, Kind: "http_error",
++				Message: attempt.classified.message,
 +			})
 +		}
 +	}
@@ -995,6 +1157,8 @@ index 0000000..b7b3406
 +	model = firstNonEmpty(strings.TrimSpace(model), LookupProviderProfile(PlatformMistral).DefaultTestModel)
 +	body, _ := json.Marshal(createOpenAIChatCompletionsTestPayload(account.GetMappedModel(model), prompt))
 +	ctx := withMistralRequestState(c.Request.Context(), &mistralRequestState{started: time.Now(), model: model, accountTest: true})
++	slot := new(*mistralUpstreamError)
++	ctx = context.WithValue(ctx, (**mistralUpstreamError)(nil), slot)
 +	target, err := s.openaiGatewayService.rawChatCompletionsURL(account)
 +	if err != nil {
 +		return s.sendErrorAndEnd(c, redactMistralText(account, err.Error()))
@@ -1007,17 +1171,21 @@ index 0000000..b7b3406
 +	}
 +	defer resp.Body.Close()
 +	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-+		return s.sendErrorAndEnd(c, fmt.Sprintf("Mistral returned HTTP %d: %s", resp.StatusCode, parseMistralError(resp.StatusCode, resp.Header, data, account).Message))
++		classified := *slot
++		if classified == nil {
++			data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
++			classified = parseMistralError(resp.StatusCode, data, account)
++		}
++		return s.sendErrorAndEnd(c, fmt.Sprintf("Mistral returned HTTP %d: %s", resp.StatusCode, classified.message))
 +	}
 +	return s.processOpenAIChatCompletionsStream(c, resp.Body)
 +}
 diff --git a/backend/internal/service/mistral_http.go b/backend/internal/service/mistral_http.go
 new file mode 100644
-index 0000000..203655b
+index 0000000..9a4567e
 --- /dev/null
 +++ b/backend/internal/service/mistral_http.go
-@@ -0,0 +1,1226 @@
+@@ -0,0 +1,1235 @@
 +package service
 +
 +import (
@@ -1072,10 +1240,6 @@ index 0000000..203655b
 +	}()
 +)
 +
-+func withoutHTTPUpstreamProfile(ctx context.Context) context.Context {
-+	return context.WithValue(ctx, httpUpstreamProfileContextKey{}, HTTPUpstreamProfileDefault)
-+}
-+
 +// mistralChatMessage is one Chat Completions message, used for both decoded
 +// input and Mistral's accepted wire shape.
 +type mistralChatMessage struct {
@@ -1116,7 +1280,6 @@ index 0000000..203655b
 +// top-level key so that the HTTP lanes forward unknown parameters.
 +type mistralChatRequest struct {
 +	fields    map[string]json.RawMessage
-+	model     string
 +	wireModel string
 +	messages  []mistralChatMessage
 +	tools     []mistralChatTool
@@ -1166,8 +1329,7 @@ index 0000000..203655b
 +		}
 +	}
 +	model, _ := mistralField[string](req.fields, "model")
-+	req.model = strings.TrimSpace(model)
-+	req.wireModel = strings.TrimPrefix(strings.ToLower(req.model), "mistral/")
++	req.wireModel = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "mistral/")
 +	return req, nil
 +}
 +
@@ -1420,18 +1582,18 @@ index 0000000..203655b
 +}
 +
 +func mergeMistralUserContent(first, second json.RawMessage) json.RawMessage {
-+	_, firstArray := mistralContentParts(first)
-+	_, secondArray := mistralContentParts(second)
++	a, firstArray := mistralContentParts(first)
++	b, secondArray := mistralContentParts(second)
 +	if !firstArray && !secondArray {
 +		joined := strings.Join(slices.DeleteFunc([]string{mistralJSONText(first), mistralJSONText(second)}, func(s string) bool { return s == "" }), "\n\n")
 +		encoded, _ := json.Marshal(joined)
 +		return encoded
 +	}
 +	parts := []mistralPart{}
-+	for _, raw := range []json.RawMessage{first, second} {
-+		if items, ok := mistralContentParts(raw); ok {
++	for i, items := range [][]mistralPart{a, b} {
++		if []bool{firstArray, secondArray}[i] {
 +			parts = append(parts, items...)
-+		} else if text := mistralJSONText(raw); text != "" {
++		} else if text := mistralJSONText([]json.RawMessage{first, second}[i]); text != "" {
 +			parts = append(parts, mistralTextPart(text))
 +		}
 +	}
@@ -1447,12 +1609,14 @@ index 0000000..203655b
 +// buildMistralHTTPPayload rewrites a Chat Completions request for Mistral HTTP delivery.
 +// In vibe_http mode, it adds Vibe 3.2.0 wire metadata and keeps only the newest 8 images.
 +// It returns the request body and the reverse map of rewritten tool call IDs.
-+func buildMistralHTTPPayload(req *mistralChatRequest, account *Account, mode, sessionID string) ([]byte, map[string]string, error) {
++func buildMistralHTTPPayload(req *mistralChatRequest, account *Account, mode, sessionID string, checked bool) ([]byte, map[string]string, error) {
 +	if isJSONNull(req.fields["messages"]) {
 +		return nil, nil, mistralClientError("decode Mistral messages: missing messages")
 +	}
-+	if name := req.duplicateToolName(); name != "" {
-+		return nil, nil, mistralClientError("duplicate Mistral tool name %q", name)
++	if !checked {
++		if name := req.duplicateToolName(); name != "" {
++			return nil, nil, mistralClientError("duplicate Mistral tool name %q", name)
++		}
 +	}
 +	var tools []mistralChatTool
 +	for _, tool := range req.tools {
@@ -1518,9 +1682,10 @@ index 0000000..203655b
 +		return mapped
 +	}
 +	existingIDs := map[string]bool{}
-+	for _, message := range messages {
-+		var calls []mistralChatToolCall
-+		if message.Role == "assistant" && json.Unmarshal(message.ToolCalls, &calls) == nil {
++	callsByMessage := make([][]mistralChatToolCall, len(messages))
++	for i, message := range messages {
++		if message.Role == "assistant" && json.Unmarshal(message.ToolCalls, &callsByMessage[i]) == nil {
++			calls := callsByMessage[i]
 +			for _, call := range calls {
 +				existingIDs[mistralJSONText(call.ID)] = true
 +			}
@@ -1587,8 +1752,8 @@ index 0000000..203655b
 +			out = append(out, mistralChatMessage{Role: role, Content: content})
 +		case "assistant":
 +			closeTurn()
-+			var rawCalls, wireCalls []mistralChatToolCall
-+			_ = json.Unmarshal(message.ToolCalls, &rawCalls)
++			rawCalls := callsByMessage[i]
++			var wireCalls []mistralChatToolCall
 +			nextOrder := make([]string, 0, len(rawCalls))
 +			nextByRaw := make(map[string]string, len(rawCalls))
 +			for _, call := range rawCalls {
@@ -1656,7 +1821,8 @@ index 0000000..203655b
 +	}
 +
 +	fields := maps.Clone(req.fields)
-+	if req.wireModel != strings.ToLower(req.model) {
++	model, _ := mistralField[string](fields, "model")
++	if req.wireModel != strings.ToLower(strings.TrimSpace(model)) {
 +		fields["model"], _ = json.Marshal(req.wireModel)
 +	}
 +	fields["messages"], _ = json.Marshal(out)
@@ -1726,6 +1892,10 @@ index 0000000..203655b
 +// sendMistralCCUpstreamRequest is the Mistral branch of sendCCUpstreamRequest.
 +func (s *OpenAIGatewayService) sendMistralCCUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, targetURL string, body []byte, stream bool, token, userAgent string, preparedHeaders http.Header) (*http.Response, error) {
 +	ctx, state := ensureMistralRequestState(ctx, body)
++	slot, _ := ctx.Value((**mistralUpstreamError)(nil)).(**mistralUpstreamError)
++	if slot != nil {
++		*slot = nil
++	}
 +	var current string
 +	var canFallback bool
 +	var err error
@@ -1745,18 +1915,23 @@ index 0000000..203655b
 +		return mistralClientErrorResponse(account, err.Error()), nil
 +	}
 +	affinity := ""
++	checked := false
 +	for {
 +		logger.L().Debug("Mistral lane selected", zap.Int64("account_id", account.ID), zap.String("lane", current))
 +		var resp *http.Response
++		var classified *mistralUpstreamError
++		if slot != nil {
++			*slot = nil
++		}
 +		var reverseIDs map[string]string
 +		if current == mistralModeVibeACP {
-+			resp, err = s.forwardViaMistralACP(ctx, account, state, req, len(body), targetURL, token, stream, preparedHeaders)
++			resp, classified, err = s.forwardViaMistralACP(ctx, account, state, req, len(body), targetURL, token, stream, preparedHeaders)
 +		} else {
 +			if affinity == "" {
 +				affinity = deriveMistralSessionAffinity(c, account, body, preparedHeaders)
 +			}
 +			var payload []byte
-+			if payload, reverseIDs, err = buildMistralHTTPPayload(req, account, current, affinity); err != nil {
++			if payload, reverseIDs, err = buildMistralHTTPPayload(req, account, current, affinity, checked); err != nil {
 +				return mistralClientErrorResponse(account, err.Error()), nil
 +			}
 +			resp, err = s.sendMistralUpstream(ctx, c, account, targetURL, payload, stream, token, mistralLaneUserAgent(c, current, userAgent), affinity, preparedHeaders)
@@ -1767,27 +1942,43 @@ index 0000000..203655b
 +		if current != mistralModeVibeACP {
 +			ensureMistralRequestIDHeader(resp.Header)
 +		}
-+		if resp.StatusCode == http.StatusPaymentRequired && current != AccountModePayG && canFallback {
-+			rejected, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
++		fallback := resp.StatusCode == http.StatusPaymentRequired && current != AccountModePayG && canFallback
++		var readErr error
++		if classified == nil && (fallback || state.accountTest && resp.StatusCode >= 300) {
++			var rejected []byte
++			rejected, readErr = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 +			resp.Body.Close()
 +			resp.Body = io.NopCloser(bytes.NewReader(rejected))
-+			classified := parseMistralError(resp.StatusCode, resp.Header, rejected, account)
++			classified = parseMistralError(resp.StatusCode, rejected, account)
++		}
++		if fallback && readErr == nil && classified.providerCode == 2304 && ctx.Err() == nil {
 +			state.mu.Lock()
-+			// Do not replay on another lane after billable tokens were measured.
-+			measured := state.turn.measured()
-+			state.mu.Unlock()
-+			if readErr == nil && classified.ProviderCode == 2304 && !measured && ctx.Err() == nil && state.walletFallback.CompareAndSwap(false, true) {
-+				logger.L().Info("Mistral 402 fallback to payg", zap.Int64("account_id", account.ID), zap.String("request_id", resp.Header.Get("X-Request-Id")))
-+				state.mu.Lock()
-+				state.usedACP, state.returnedHTTPError, state.upstreamModel = false, false, ""
++			allowed := !state.walletFallback && !state.turn.measured()
++			if allowed {
++				state.walletFallback = true
++				state.usedACP, state.upstreamModel = false, ""
 +				state.turn, state.firstTokenMs = acpTurnResult{}, nil
-+				state.mu.Unlock()
++			}
++			state.mu.Unlock()
++			if allowed {
++				state.returnedHTTPError = false
++				resp.Body.Close()
++				logger.L().Info("Mistral 402 fallback to payg", zap.Int64("account_id", account.ID), zap.String("request_id", resp.Header.Get("X-Request-Id")))
 +				if s.rateLimitService != nil {
-+					s.rateLimitService.handleMistralUpstreamError(ctx, account, classified)
++					s.rateLimitService.handleMistralUpstreamError(ctx, account, classified, resp.Header)
++				}
++				if current == mistralModeVibeACP {
++					mode, _, _ := mistralACPToolChoice(req.fields["tool_choice"])
++					checked = mode != "none"
++				} else {
++					checked = true
 +				}
 +				current = AccountModePayG
 +				continue
 +			}
++		}
++		if slot != nil {
++			*slot = classified
 +		}
 +		if resp.StatusCode >= 200 && resp.StatusCode < 300 && current != mistralModeVibeACP {
 +			resp.Body = newMistralCCResponseNormalizer(resp.Body, stream, reverseIDs, s.cfg)
@@ -1799,25 +1990,23 @@ index 0000000..203655b
 +	}
 +}
 +
-+// mistralLaneUserAgent returns the Vibe User-Agent in vibe_http mode and strips
-+// Vibe attribution in payg mode. A nil result removes the client header.
-+func mistralLaneUserAgent(c *gin.Context, mode, userAgent string) *string {
++func mistralLaneUserAgent(c *gin.Context, mode, userAgent string) string {
 +	if mode == mistralModeVibeHTTP {
-+		value := firstNonEmpty(userAgent, mistralVibeUserAgent)
-+		return &value
++		return firstNonEmpty(userAgent, mistralVibeUserAgent)
 +	}
 +	if strings.HasPrefix(strings.ToLower(userAgent), mistralVibeUAPrefix) {
 +		userAgent = ""
 +	}
-+	if userAgent == "" && c != nil && c.Request != nil && strings.HasPrefix(strings.ToLower(c.Request.UserAgent()), mistralVibeUAPrefix) {
-+		return nil
++	if userAgent == "" && c != nil && c.Request != nil {
++		userAgent = c.Request.UserAgent()
++		if strings.HasPrefix(strings.ToLower(userAgent), mistralVibeUAPrefix) {
++			return ""
++		}
 +	}
-+	return &userAgent
++	return userAgent
 +}
 +
-+// sendMistralUpstream sends one Mistral HTTP lane request over HTTP/1.1 with
-+// account headers and proxy. userAgent nil removes the client User-Agent.
-+func (s *OpenAIGatewayService) sendMistralUpstream(ctx context.Context, c *gin.Context, account *Account, targetURL string, body []byte, stream bool, token string, userAgent *string, affinity string, preparedHeaders http.Header) (*http.Response, error) {
++func (s *OpenAIGatewayService) sendMistralUpstream(ctx context.Context, c *gin.Context, account *Account, targetURL string, body []byte, stream bool, token, userAgent, affinity string, preparedHeaders http.Header) (*http.Response, error) {
 +	upstreamCtx, release := detachUpstreamContext(ctx)
 +	req, err := http.NewRequestWithContext(withoutHTTPUpstreamProfile(upstreamCtx), http.MethodPost, targetURL, bytes.NewReader(body))
 +	release()
@@ -1828,9 +2017,6 @@ index 0000000..203655b
 +	if c != nil && c.Request != nil {
 +		if value := c.Request.Header.Get("Accept-Language"); value != "" {
 +			req.Header.Set("Accept-Language", value)
-+		}
-+		if value := c.Request.UserAgent(); value != "" {
-+			req.Header.Set("User-Agent", value)
 +		}
 +	}
 +	for key, values := range preparedHeaders {
@@ -1848,18 +2034,11 @@ index 0000000..203655b
 +		req.Header.Set("Accept", "text/event-stream")
 +	}
 +	req.Header.Set("X-Affinity", affinity)
-+	switch {
-+	case userAgent == nil:
-+		req.Header.Del("User-Agent")
-+	case *userAgent != "":
-+		req.Header.Set("User-Agent", *userAgent)
++	if userAgent != "" {
++		req.Header.Set("User-Agent", userAgent)
 +	}
 +	account.ApplyHeaderOverrides(req.Context(), req.Header)
-+	proxyURL := ""
-+	if account.ProxyID != nil && account.Proxy != nil {
-+		proxyURL = account.Proxy.URL()
-+	}
-+	resp, err := s.doOpenAIUpstream(req, proxyURL, account)
++	resp, err := s.doOpenAIUpstream(req, mistralProxyURL(account), account)
 +	if err != nil {
 +		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 +	}
@@ -1873,8 +2052,6 @@ index 0000000..203655b
 +type mistralCCResponseNormalizer struct {
 +	source    io.ReadCloser
 +	reader    *boundedSSELineReader
-+	stream    bool
-+	frame     []byte
 +	pending   bytes.Buffer
 +	seenTools map[int]bool
 +	reverse   map[string]string
@@ -1884,12 +2061,17 @@ index 0000000..203655b
 +}
 +
 +func newMistralCCResponseNormalizer(source io.ReadCloser, stream bool, reverse map[string]string, cfg *config.Config) *mistralCCResponseNormalizer {
-+	return &mistralCCResponseNormalizer{source: source, reader: newBoundedSSELineReader(source, cfg), stream: stream, seenTools: map[int]bool{}, reverse: reverse}
++	n := &mistralCCResponseNormalizer{source: source, seenTools: map[int]bool{}, reverse: reverse}
++	if stream {
++		n.reader = newBoundedSSELineReader(source, cfg)
++	}
++	return n
 +}
 +
 +func (n *mistralCCResponseNormalizer) Read(p []byte) (int, error) {
++	var frame []byte
 +	for n.pending.Len() == 0 && n.terminal == nil {
-+		if !n.stream {
++		if n.reader == nil {
 +			body, err := io.ReadAll(io.LimitReader(n.source, 64<<20+1))
 +			n.terminal = io.EOF
 +			switch {
@@ -1898,7 +2080,7 @@ index 0000000..203655b
 +			case len(body) > 64<<20:
 +				n.terminal = errors.New("Mistral response exceeds limit")
 +			default:
-+				if body, err = n.normalize(body); err != nil {
++				if body, _, err = n.normalize(body); err != nil {
 +					n.terminal = err
 +				} else {
 +					n.pending.Write(body)
@@ -1907,15 +2089,15 @@ index 0000000..203655b
 +			break
 +		}
 +		line, err := n.reader.ReadLine()
-+		n.frame = append(n.frame, line...)
++		frame = append(frame, line...)
 +		if err == nil && len(bytes.TrimRight(line, "\r\n")) > 0 {
 +			continue
 +		}
 +		if err != nil {
 +			n.terminal = err
 +		}
-+		if len(n.frame) > 0 && (err == nil || errors.Is(err, io.EOF)) {
-+			if normalizeErr := n.flushFrame(); normalizeErr != nil {
++		if len(frame) > 0 && (err == nil || errors.Is(err, io.EOF)) {
++			if normalizeErr := n.flushFrame(frame); normalizeErr != nil {
 +				n.terminal = normalizeErr
 +			}
 +		}
@@ -1928,9 +2110,7 @@ index 0000000..203655b
 +
 +// flushFrame writes one SSE event, rewriting its data line only when the
 +// payload changes.
-+func (n *mistralCCResponseNormalizer) flushFrame() error {
-+	frame := n.frame
-+	n.frame = nil
++func (n *mistralCCResponseNormalizer) flushFrame(frame []byte) error {
 +	var data []byte
 +	for _, line := range bytes.SplitAfter(frame, []byte("\n")) {
 +		if payload, ok := bytes.CutPrefix(bytes.TrimRight(line, "\r\n"), []byte("data:")); ok {
@@ -1941,11 +2121,11 @@ index 0000000..203655b
 +		n.pending.Write(frame)
 +		return nil
 +	}
-+	changed, err := n.normalize(data)
++	payload, changed, err := n.normalize(data)
 +	if err != nil {
 +		return err
 +	}
-+	if bytes.Equal(changed, data) {
++	if !changed {
 +		n.pending.Write(frame)
 +		return nil
 +	}
@@ -1956,21 +2136,21 @@ index 0000000..203655b
 +		} else if !written {
 +			written = true
 +			n.pending.WriteString("data: ")
-+			n.pending.Write(changed)
++			n.pending.Write(payload)
 +			n.pending.WriteString("\n")
 +		}
 +	}
 +	return nil
 +}
 +
-+func (n *mistralCCResponseNormalizer) normalize(body []byte) ([]byte, error) {
++func (n *mistralCCResponseNormalizer) normalize(body []byte) ([]byte, bool, error) {
 +	var envelope map[string]json.RawMessage
 +	if json.Unmarshal(body, &envelope) != nil {
-+		return nil, errors.New("invalid Mistral response JSON")
++		return nil, false, errors.New("invalid Mistral response JSON")
 +	}
 +	var choices []map[string]json.RawMessage
 +	if json.Unmarshal(envelope["choices"], &choices) != nil || len(choices) == 0 {
-+		return body, nil
++		return body, false, nil
 +	}
 +	changed := false
 +	for _, choice := range choices {
@@ -1979,10 +2159,11 @@ index 0000000..203655b
 +		}
 +	}
 +	if !changed {
-+		return body, nil
++		return body, false, nil
 +	}
 +	envelope["choices"], _ = json.Marshal(choices)
-+	return json.Marshal(envelope)
++	out, err := json.Marshal(envelope)
++	return out, true, err
 +}
 +
 +func (n *mistralCCResponseNormalizer) normalizeChoice(choice map[string]json.RawMessage) bool {
@@ -2141,18 +2322,14 @@ index 0000000..203655b
 +	account        *Account
 +	cacheReasoning func([]apicompat.ResponsesStreamEvent)
 +	pending        bytes.Buffer
-+	done           bool
 +	sawFinish      bool
-+	err            error
++	terminal       error
 +}
 +
 +func (b *mistralChatResponsesBody) Read(p []byte) (int, error) {
 +	for b.pending.Len() == 0 {
-+		if b.err != nil {
-+			return 0, b.err
-+		}
-+		if b.done {
-+			return 0, io.EOF
++		if b.terminal != nil {
++			return 0, b.terminal
 +		}
 +		line, readErr := b.reader.ReadLine()
 +		if len(line) > 0 {
@@ -2169,7 +2346,7 @@ index 0000000..203655b
 +				b.handleFrame(frame)
 +			}
 +			// A clean EOF without [DONE] must not synthesize response.completed.
-+			if !b.done {
++			if b.terminal == nil {
 +				b.fail(errMistralChatStreamTruncated, false)
 +			}
 +		}
@@ -2179,7 +2356,7 @@ index 0000000..203655b
 +
 +func (b *mistralChatResponsesBody) handleFrame(frame openAICompatSSEFrame) {
 +	data := strings.TrimSpace(frame.Data)
-+	if b.done || data == "" {
++	if b.terminal != nil || data == "" {
 +		return
 +	}
 +	if data == "[DONE]" {
@@ -2189,7 +2366,7 @@ index 0000000..203655b
 +		case b.state.ValidateToolCallArguments() != nil:
 +			b.fail(errors.New("invalid tool call arguments from Mistral upstream"), true)
 +		default:
-+			b.done = true
++			b.terminal = io.EOF
 +			b.writeEvents(apicompat.FinalizeChatCompletionsResponsesStream(b.state))
 +		}
 +		return
@@ -2219,14 +2396,14 @@ index 0000000..203655b
 +// fail ends the stream with err, first emitting an SSE error event when emit
 +// is true.
 +func (b *mistralChatResponsesBody) fail(err error, emit bool) {
-+	if b.err != nil {
++	if b.terminal != nil && b.terminal != io.EOF {
 +		return
 +	}
 +	if emit {
 +		raw, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": "upstream_error", "message": err.Error()}})
 +		b.pending.WriteString("event: error\ndata: " + string(raw) + "\n\n")
 +	}
-+	b.done, b.err = true, err
++	b.terminal = err
 +}
 +
 +func (b *mistralChatResponsesBody) writeEvents(events []apicompat.ResponsesStreamEvent) {
@@ -2245,7 +2422,7 @@ index 0000000..203655b
 +
 +func (b *mistralChatResponsesBody) Close() error { return b.source.Close() }
 diff --git a/backend/internal/service/openai_gateway_cc_pipeline.go b/backend/internal/service/openai_gateway_cc_pipeline.go
-index 35da55a..8e33ff2 100644
+index 889d504..f62c129 100644
 --- a/backend/internal/service/openai_gateway_cc_pipeline.go
 +++ b/backend/internal/service/openai_gateway_cc_pipeline.go
 @@ -229,6 +229,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
@@ -2259,29 +2436,36 @@ index 35da55a..8e33ff2 100644
  	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
  	releaseUpstreamCtx()
 diff --git a/backend/internal/service/openai_gateway_chat_completions.go b/backend/internal/service/openai_gateway_chat_completions.go
-index 3eaac1c..b06c97b 100644
+index 3eaac1c..1eb3f40 100644
 --- a/backend/internal/service/openai_gateway_chat_completions.go
 +++ b/backend/internal/service/openai_gateway_chat_completions.go
-@@ -96,6 +96,9 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
+@@ -95,7 +95,12 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
+ 	body []byte,
  	promptCacheKey string,
  	defaultMappedModel string,
- ) (*OpenAIForwardResult, error) {
+-) (*OpenAIForwardResult, error) {
++) (result *OpenAIForwardResult, err error) {
 +	if account != nil && account.Platform == PlatformMistral {
-+		return s.forwardMistralChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel)
++		var finish func()
++		ctx, finish = s.beginMistralForward(ctx, c, account, time.Now(), gjson.GetBytes(body, "model").String(), &result, &err)
++		defer finish()
 +	}
  	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
  }
  
 diff --git a/backend/internal/service/openai_gateway_forward.go b/backend/internal/service/openai_gateway_forward.go
-index 518091a..282af13 100644
+index c847861..f32ec8f 100644
 --- a/backend/internal/service/openai_gateway_forward.go
 +++ b/backend/internal/service/openai_gateway_forward.go
-@@ -19,7 +19,16 @@ import (
+@@ -20,10 +20,19 @@ import (
  )
  
  // Forward forwards request to OpenAI API
 -func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
 +func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (result *OpenAIForwardResult, forwardErr error) {
+ 	if openaivideo.File(ctx) != nil {
+ 		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
+ 	}
 +	if account != nil && account.Platform == PlatformMistral {
 +		if err := validateMistralResponsesHistory(body); err != nil {
 +			writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -2295,7 +2479,7 @@ index 518091a..282af13 100644
  	ClearActualOpenAIUpstreamEndpoint(c)
  	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 diff --git a/backend/internal/service/openai_gateway_messages.go b/backend/internal/service/openai_gateway_messages.go
-index 1332f81..3766957 100644
+index 899c840..a93239b 100644
 --- a/backend/internal/service/openai_gateway_messages.go
 +++ b/backend/internal/service/openai_gateway_messages.go
 @@ -32,7 +32,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
@@ -2313,10 +2497,10 @@ index 1332f81..3766957 100644
  	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
  	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
 diff --git a/backend/internal/service/openai_gateway_service.go b/backend/internal/service/openai_gateway_service.go
-index 59efc3c..f0613ff 100644
+index f311e50..cbb5404 100644
 --- a/backend/internal/service/openai_gateway_service.go
 +++ b/backend/internal/service/openai_gateway_service.go
-@@ -452,6 +452,7 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
+@@ -465,6 +465,7 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
  
  // OpenAIGatewayService handles OpenAI API gateway operations
  type OpenAIGatewayService struct {
@@ -2324,7 +2508,7 @@ index 59efc3c..f0613ff 100644
  	accountRepo           AccountRepository
  	usageLogRepo          UsageLogRepository
  	usageBillingRepo      UsageBillingRepository
-@@ -738,6 +739,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
+@@ -754,6 +755,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
  		return
  	}
  	s.openaiCompatSessionResponses.Close()
@@ -2347,23 +2531,15 @@ index 550dd6a..99c9c39 100644
  		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
  		if handled {
 diff --git a/backend/internal/service/openai_upstream_connection_reset.go b/backend/internal/service/openai_upstream_connection_reset.go
-index 19f2bc0..5388e17 100644
+index 19f2bc0..12327b9 100644
 --- a/backend/internal/service/openai_upstream_connection_reset.go
 +++ b/backend/internal/service/openai_upstream_connection_reset.go
-@@ -7,6 +7,7 @@ import (
- 	"net"
- 	"net/http"
- 	"strings"
-+	"sync/atomic"
- 	"syscall"
- 
- 	"github.com/gin-gonic/gin"
-@@ -130,5 +131,8 @@ func openAIUpstreamResetRetryAllowed(
+@@ -130,5 +130,8 @@ func openAIUpstreamResetRetryAllowed(
  	if IsResponseCommitted(c) {
  		return false
  	}
-+	if retry, ok := req.Context().Value(openAIUpstreamRetryKey{}).(*atomic.Bool); ok && retry != nil && OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore {
-+		return retry.CompareAndSwap(false, true)
++	if state, ok := req.Context().Value((*mistralRequestState)(nil)).(*mistralRequestState); ok && OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore {
++		return state.claimRetry()
 +	}
  	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
  }
@@ -2381,7 +2557,7 @@ index dcb1e17..eab3657 100644
  	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
  	ingressMode := OpenAIWSIngressModeCtxPool
 diff --git a/backend/internal/service/openai_ws_http_bridge.go b/backend/internal/service/openai_ws_http_bridge.go
-index ec4a3ce..054f572 100644
+index 9e4f79d..579650b 100644
 --- a/backend/internal/service/openai_ws_http_bridge.go
 +++ b/backend/internal/service/openai_ws_http_bridge.go
 @@ -463,7 +463,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
@@ -2393,7 +2569,7 @@ index ec4a3ce..054f572 100644
  	if s == nil {
  		return nil, errors.New("service is nil")
  	}
-@@ -607,13 +607,25 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
+@@ -610,13 +610,25 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
  
  	turnStart := time.Now()
  	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
@@ -2423,7 +2599,7 @@ index ec4a3ce..054f572 100644
  		if err != nil {
  			if turn == 1 {
  				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
-@@ -642,7 +654,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
+@@ -645,7 +657,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
  		if retryErr != nil {
  			return nil, fmt.Errorf("normalize websocket http bridge rejected field retry: %w", retryErr)
  		}

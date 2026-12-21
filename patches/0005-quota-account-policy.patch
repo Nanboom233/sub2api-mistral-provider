@@ -1,5 +1,156 @@
+diff --git a/backend/ent/channelmonitor/channelmonitor.go b/backend/ent/channelmonitor/channelmonitor.go
+index 552b2ec..b099426 100644
+--- a/backend/ent/channelmonitor/channelmonitor.go
++++ b/backend/ent/channelmonitor/channelmonitor.go
+@@ -185,6 +185,7 @@ const (
+ 	ProviderMinimax     Provider = "minimax"
+ 	ProviderOpencodeGo  Provider = "opencode_go"
+ 	ProviderOllamaCloud Provider = "ollama_cloud"
++	ProviderMistral     Provider = "mistral"
+ )
+
+ func (pr Provider) String() string {
+@@ -194,7 +195,7 @@ func (pr Provider) String() string {
+ // ProviderValidator is a validator for the "provider" field enum values. It is called by the builders before save.
+ func ProviderValidator(pr Provider) error {
+ 	switch pr {
+-	case ProviderOpenai, ProviderAnthropic, ProviderGemini, ProviderGrok, ProviderAntigravity, ProviderKimi, ProviderZhipu, ProviderDeepseek, ProviderMinimax, ProviderOpencodeGo, ProviderOllamaCloud:
++	case ProviderOpenai, ProviderAnthropic, ProviderGemini, ProviderGrok, ProviderAntigravity, ProviderKimi, ProviderZhipu, ProviderDeepseek, ProviderMinimax, ProviderOpencodeGo, ProviderOllamaCloud, ProviderMistral:
+ 		return nil
+ 	default:
+ 		return fmt.Errorf("channelmonitor: invalid enum value for provider field: %q", pr)
+diff --git a/backend/ent/channelmonitorrequesttemplate/channelmonitorrequesttemplate.go b/backend/ent/channelmonitorrequesttemplate/channelmonitorrequesttemplate.go
+index b952867..dbc70ba 100644
+--- a/backend/ent/channelmonitorrequesttemplate/channelmonitorrequesttemplate.go
++++ b/backend/ent/channelmonitorrequesttemplate/channelmonitorrequesttemplate.go
+@@ -111,6 +111,7 @@ const (
+ 	ProviderMinimax     Provider = "minimax"
+ 	ProviderOpencodeGo  Provider = "opencode_go"
+ 	ProviderOllamaCloud Provider = "ollama_cloud"
++	ProviderMistral     Provider = "mistral"
+ )
+
+ func (pr Provider) String() string {
+@@ -120,7 +121,7 @@ func (pr Provider) String() string {
+ // ProviderValidator is a validator for the "provider" field enum values. It is called by the builders before save.
+ func ProviderValidator(pr Provider) error {
+ 	switch pr {
+-	case ProviderOpenai, ProviderAnthropic, ProviderGemini, ProviderGrok, ProviderAntigravity, ProviderKimi, ProviderZhipu, ProviderDeepseek, ProviderMinimax, ProviderOpencodeGo, ProviderOllamaCloud:
++	case ProviderOpenai, ProviderAnthropic, ProviderGemini, ProviderGrok, ProviderAntigravity, ProviderKimi, ProviderZhipu, ProviderDeepseek, ProviderMinimax, ProviderOpencodeGo, ProviderOllamaCloud, ProviderMistral:
+ 		return nil
+ 	default:
+ 		return fmt.Errorf("channelmonitorrequesttemplate: invalid enum value for provider field: %q", pr)
+diff --git a/backend/ent/migrate/schema.go b/backend/ent/migrate/schema.go
+index 2e140f8..e67b816 100644
+--- a/backend/ent/migrate/schema.go
++++ b/backend/ent/migrate/schema.go
+@@ -623,7 +623,7 @@ var (
+ 		{Name: "created_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+ 		{Name: "updated_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+ 		{Name: "name", Type: field.TypeString, Size: 100},
+-		{Name: "provider", Type: field.TypeEnum, Enums: []string{"openai", "anthropic", "gemini", "grok", "antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud"}},
++		{Name: "provider", Type: field.TypeEnum, Enums: []string{"openai", "anthropic", "gemini", "grok", "antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud", "mistral"}},
+ 		{Name: "check_mode", Type: field.TypeString, Size: 32, Default: "probe"},
+ 		{Name: "account_id", Type: field.TypeInt64, Nullable: true},
+ 		{Name: "api_mode", Type: field.TypeString, Size: 32, Default: "chat_completions"},
+@@ -776,7 +776,7 @@ var (
+ 		{Name: "created_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+ 		{Name: "updated_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+ 		{Name: "name", Type: field.TypeString, Size: 100},
+-		{Name: "provider", Type: field.TypeEnum, Enums: []string{"openai", "anthropic", "gemini", "grok", "antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud"}},
++		{Name: "provider", Type: field.TypeEnum, Enums: []string{"openai", "anthropic", "gemini", "grok", "antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud", "mistral"}},
+ 		{Name: "api_mode", Type: field.TypeString, Size: 32, Default: "chat_completions"},
+ 		{Name: "description", Type: field.TypeString, Nullable: true, Size: 500, Default: ""},
+ 		{Name: "extra_headers", Type: field.TypeJSON},
+diff --git a/backend/ent/schema/channel_monitor.go b/backend/ent/schema/channel_monitor.go
+index ab1203f..597b184 100644
+--- a/backend/ent/schema/channel_monitor.go
++++ b/backend/ent/schema/channel_monitor.go
+@@ -36,7 +36,7 @@ func (ChannelMonitor) Fields() []ent.Field {
+ 			MaxLen(100),
+ 		field.Enum("provider").
+ 			Values("openai", "anthropic", "gemini", "grok",
+-				"antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud"),
++				"antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud", "mistral"),
+ 		// check_mode: 'probe' | 'quota' | 'quota_probe'
+ 		//   probe       - LLM 探活（默认，原有行为）
+ 		//   quota       - 仅查关联账号的用量/余额（零 LLM 成本；endpoint/api_key 可空）
+diff --git a/backend/ent/schema/channel_monitor_request_template.go b/backend/ent/schema/channel_monitor_request_template.go
+index ed2bdea..97bdd69 100644
+--- a/backend/ent/schema/channel_monitor_request_template.go
++++ b/backend/ent/schema/channel_monitor_request_template.go
+@@ -40,7 +40,7 @@ func (ChannelMonitorRequestTemplate) Fields() []ent.Field {
+ 			MaxLen(100),
+ 		field.Enum("provider").
+ 			Values("openai", "anthropic", "gemini", "grok",
+-				"antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud"),
++				"antigravity", "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "ollama_cloud", "mistral"),
+ 		field.String("api_mode").
+ 			Default("chat_completions").
+ 			MaxLen(32).
+diff --git a/backend/internal/domain/channel_monitor_quota.go b/backend/internal/domain/channel_monitor_quota.go
+index 7d5955b..d6831a9 100644
+--- a/backend/internal/domain/channel_monitor_quota.go
++++ b/backend/internal/domain/channel_monitor_quota.go
+@@ -24,6 +24,8 @@ import "time"
+ //   - "daily"      日窗口（Gemini 日配额 / Grok 日请求）
+ //   - "30d"        30 天窗口（Grok 月度）
+ //   - "total"      无窗口语义的总量额度（Antigravity per-model 等）
++//   - "vibe"       Mistral Vibe wallet
++//   - "api"        Mistral API wallet
+ //
+ // 同一 Window 可能出现多条（Gemini 多档日配额、Antigravity per-model、
+ // Grok requests/tokens），用 Label 区分：Label 是机器 token（requests/tokens/
+@@ -35,6 +37,8 @@ type MonitorQuotaTier struct {
+ 	Used        float64 `json:"used,omitempty"`
+ 	Limit       float64 `json:"limit,omitempty"`
+ 	ResetAt     string  `json:"reset_at,omitempty"` // RFC3339；未知时留空
++	NoBudget    bool    `json:"no_budget,omitempty"`
++	PaygEnabled *bool   `json:"payg_enabled,omitempty"`
+ }
+
+ // MonitorQuotaSnapshot 一次配额查询的完整快照。
+@@ -43,6 +47,8 @@ type MonitorQuotaTier struct {
+ //   - "usage"      海外平台（AccountUsageService.GetUsage）
+ //   - "cn_quota"   国产 Coding Plan（CNProviderQuotaService.QueryUsage）
+ //   - "cn_balance" 国产按量付费余额（CNProviderBalanceService.QueryBalance）
++//   - "ollama_quota" Ollama Cloud usage snapshot
++//   - "mistral_quota" Mistral billing wallets
+ type MonitorQuotaSnapshot struct {
+ 	Source    string             `json:"source"`
+ 	Success   bool               `json:"success"`
+@@ -58,6 +64,7 @@ type MonitorQuotaSnapshot struct {
+ 	// CredentialInvalid 上游 401/403 鉴权失败（区别于网络/解析错误），
+ 	// 检测状态据此推导 failed 而非 error。
+ 	CredentialInvalid bool      `json:"credential_invalid,omitempty"`
++	DegradedReason    string    `json:"degraded_reason,omitempty"`
+ 	Error             string    `json:"error,omitempty"` // Success=false 时的错误摘要
+ 	FetchedAt         time.Time `json:"fetched_at"`
+ }
+diff --git a/backend/internal/handler/admin/channel_monitor_handler.go b/backend/internal/handler/admin/channel_monitor_handler.go
+index 9854e65..47bd86c 100644
+--- a/backend/internal/handler/admin/channel_monitor_handler.go
++++ b/backend/internal/handler/admin/channel_monitor_handler.go
+@@ -40,7 +40,7 @@ func NewChannelMonitorHandler(monitorService *service.ChannelMonitorService) *Ch
+
+ type channelMonitorCreateRequest struct {
+ 	Name             string            `json:"name" binding:"required,max=100"`
+-	Provider         string            `json:"provider" binding:"required,oneof=openai anthropic gemini grok antigravity kimi zhipu deepseek minimax opencode_go ollama_cloud"`
++	Provider         string            `json:"provider" binding:"required,oneof=openai anthropic gemini grok antigravity kimi zhipu deepseek minimax opencode_go ollama_cloud mistral"`
+ 	APIMode          string            `json:"api_mode" binding:"omitempty,oneof=chat_completions responses"`
+ 	Endpoint         string            `json:"endpoint" binding:"omitempty,max=500"`
+ 	APIKey           string            `json:"api_key" binding:"omitempty,max=2000"`
+@@ -64,7 +64,7 @@ type channelMonitorCreateRequest struct {
+
+ type channelMonitorUpdateRequest struct {
+ 	Name             *string            `json:"name" binding:"omitempty,max=100"`
+-	Provider         *string            `json:"provider" binding:"omitempty,oneof=openai anthropic gemini grok antigravity kimi zhipu deepseek minimax opencode_go ollama_cloud"`
++	Provider         *string            `json:"provider" binding:"omitempty,oneof=openai anthropic gemini grok antigravity kimi zhipu deepseek minimax opencode_go ollama_cloud mistral"`
+ 	APIMode          *string            `json:"api_mode" binding:"omitempty,oneof=chat_completions responses"`
+ 	Endpoint         *string            `json:"endpoint" binding:"omitempty,max=500"`
+ 	APIKey           *string            `json:"api_key" binding:"omitempty,max=2000"`
 diff --git a/backend/internal/repository/account_repo.go b/backend/internal/repository/account_repo.go
-index e46f465..d89e294 100644
+index fd0b226..0226d53 100644
 --- a/backend/internal/repository/account_repo.go
 +++ b/backend/internal/repository/account_repo.go
 @@ -849,6 +849,12 @@ func lockAndMergeAccountProbeExtra(
@@ -14,7 +165,7 @@ index e46f465..d89e294 100644
 +	}
  	return extra, nil
  }
- 
+
 @@ -948,6 +954,10 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
  					- 'ollama_cloud_usage_snapshot'
  				-- 上游倍率探测已放宽到全部 API-key 平台：凭证变化即视为探测
@@ -26,15 +177,15 @@ index e46f465..d89e294 100644
  				WHEN type = 'apikey'
  					AND credentials IS DISTINCT FROM $1::jsonb
  				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe'
-@@ -3391,6 +3401,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+@@ -3408,6 +3418,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
  	}
- 
+
  	setClauses = append(setClauses, "updated_at = NOW()")
 +	setClauses = wrapMistralBulkExtra(setClauses, updates.Credentials, credentialPlaceholder, ollamaProxyIdentityChanged)
- 
+
  	whereClause := " WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
  	args = append(args, pq.Array(ids))
-@@ -4222,7 +4233,9 @@ func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID i
+@@ -4239,7 +4250,9 @@ func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID i
  	// Probe snapshots belong to the network identity; invalidate only on a real proxy change.
  	res, err := r.sql.ExecContext(ctx, `
  		UPDATE accounts SET
@@ -47,10 +198,10 @@ index e46f465..d89e294 100644
  		WHERE id=$1 AND proxy_fallback_origin_id IS NOT NULL AND deleted_at IS NULL`, accountID)
 diff --git a/backend/internal/repository/account_repo_mistral_quota.go b/backend/internal/repository/account_repo_mistral_quota.go
 new file mode 100644
-index 0000000..7ecb21d
+index 0000000..813b968
 --- /dev/null
 +++ b/backend/internal/repository/account_repo_mistral_quota.go
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,301 @@
 +package repository
 +
 +import (
@@ -59,6 +210,7 @@ index 0000000..7ecb21d
 +	"encoding/json"
 +	"errors"
 +	"strings"
++	"time"
 +
 +	dbent "github.com/Wei-Shaw/sub2api/ent"
 +	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -69,7 +221,6 @@ index 0000000..7ecb21d
 +// model_rate_limits. Ordinary account edits keep the locked database values
 +// while the connection identity stays the same, and drop them when it changes.
 +var (
-+	mistralManagedExtraKeysSQLArray   = sqlTextArrayLiteral(service.MistralManagedExtraKeys)
 +	mistralRateLimitScopeKeysSQLArray = sqlTextArrayLiteral(service.MistralRateLimitScopeKeys)
 +	mistralIdentityChangedSQL         = mistralCredentialsIdentityChangedSQL("$1")
 +)
@@ -102,7 +253,7 @@ index 0000000..7ecb21d
 +	return "(SELECT CASE WHEN _h.h = '{}'::jsonb THEN _c.c - 'model_rate_limits'" +
 +		" ELSE jsonb_set(_c.c, '{model_rate_limits}'::text[], _h.h, true) END" +
 +		" FROM LATERAL (SELECT (" + expression + ") AS e) _raw" +
-+		" CROSS JOIN LATERAL (SELECT (CASE WHEN jsonb_typeof(_raw.e) = 'object' THEN _raw.e ELSE '{}'::jsonb END) - " + mistralManagedExtraKeysSQLArray + " AS c) _c" +
++		" CROSS JOIN LATERAL (SELECT (CASE WHEN jsonb_typeof(_raw.e) = 'object' THEN _raw.e ELSE '{}'::jsonb END) - '" + service.MistralUsageSnapshotKey + "' AS c) _c" +
 +		" CROSS JOIN LATERAL (SELECT CASE WHEN jsonb_typeof(_c.c -> 'model_rate_limits') = 'object' THEN (_c.c -> 'model_rate_limits') - " + mistralRateLimitScopeKeysSQLArray + " ELSE '{}'::jsonb END AS h) _h)"
 +}
 +
@@ -110,7 +261,7 @@ index 0000000..7ecb21d
 +// snapshot in the scheduler projection, so lane checks work before the full
 +// account is loaded.
 +func projectMistralSchedulerMetadata(metadata *service.Account, account service.Account) {
-+	for _, key := range append([]string{"allow_api_fallback"}, service.MistralManagedExtraKeys...) {
++	for _, key := range []string{"allow_api_fallback", service.MistralUsageSnapshotKey} {
 +		if value, ok := account.Extra[key]; ok && value != nil {
 +			if metadata.Extra == nil {
 +				metadata.Extra = make(map[string]any)
@@ -149,11 +300,9 @@ index 0000000..7ecb21d
 +	}
 +	same := identityUnchanged || (proxyUnchanged && platform == account.Platform && accountType == account.Type &&
 +		service.MistralQuotaCredentialsEqual(credentials, account.Credentials))
-+	for _, key := range service.MistralManagedExtraKeys {
-+		delete(extra, key)
-+		if value, ok := current[key]; same && ok && value != nil {
-+			extra[key] = value
-+		}
++	delete(extra, service.MistralUsageSnapshotKey)
++	if value := current[service.MistralUsageSnapshotKey]; same && value != nil {
++		extra[service.MistralUsageSnapshotKey] = value
 +	}
 +	holds, ok := current["model_rate_limits"].(map[string]any)
 +	if !ok || len(holds) == 0 {
@@ -200,12 +349,12 @@ index 0000000..7ecb21d
 +// UpdateMistralQuotaSnapshot stores a Mistral quota probe result only while
 +// the connection identity used by the probe is current and the observation is
 +// newer than the stored one. It does not change accounts.updated_at.
-+func (r *accountRepository) UpdateMistralQuotaSnapshot(ctx context.Context, account *service.Account, snapshot service.MistralQuotaSnapshot) error {
++func (r *accountRepository) UpdateMistralQuotaSnapshot(ctx context.Context, account *service.Account, snapshot service.MistralQuotaSnapshot) (map[string]any, error) {
 +	if scoped := r.accountTransactionScope(ctx); scoped != r {
 +		return scoped.UpdateMistralQuotaSnapshot(ctx, account, snapshot)
 +	}
 +	if account == nil {
-+		return service.ErrAccountNilInput
++		return nil, service.ErrAccountNilInput
 +	}
 +	if dbent.TxFromContext(ctx) == nil {
 +		tx, err := r.client.Tx(ctx)
@@ -213,67 +362,86 @@ index 0000000..7ecb21d
 +			return r.updateMistralQuotaSnapshotInTx(ctx, account, snapshot)
 +		}
 +		if err != nil {
-+			return err
++			return nil, err
 +		}
 +		defer func() { _ = tx.Rollback() }()
-+		if err := r.updateMistralQuotaSnapshotInTx(dbent.NewTxContext(ctx, tx), account, snapshot); err != nil {
-+			return err
++		saved, err := r.updateMistralQuotaSnapshotInTx(dbent.NewTxContext(ctx, tx), account, snapshot)
++		if err != nil {
++			return nil, err
 +		}
 +		if err := tx.Commit(); err != nil {
-+			return err
++			return nil, err
 +		}
 +		r.syncSchedulerAccountSnapshot(ctx, account.ID)
-+		return nil
++		return saved, nil
 +	}
 +	return r.updateMistralQuotaSnapshotInTx(ctx, account, snapshot)
 +}
 +
-+func (r *accountRepository) updateMistralQuotaSnapshotInTx(ctx context.Context, account *service.Account, snapshot service.MistralQuotaSnapshot) error {
++func (r *accountRepository) updateMistralQuotaSnapshotInTx(ctx context.Context, account *service.Account, snapshot service.MistralQuotaSnapshot) (map[string]any, error) {
 +	client := clientFromContext(ctx, r.client)
 +	matches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
 +	if err != nil {
-+		return err
++		return nil, err
 +	}
 +	if !matches {
-+		return service.ErrMistralQuotaSnapshotStale
++		return nil, service.ErrMistralQuotaSnapshotStale
 +	}
 +	locked := &service.Account{Credentials: map[string]any{}}
-+	var credentialsJSON []byte
++	var credentialsJSON, snapshotJSON []byte
 +	err = scanSingleRow(ctx, client, `
-+		SELECT platform, type, credentials, proxy_id
++		SELECT platform, type, credentials, proxy_id,
++			COALESCE(CASE WHEN jsonb_typeof(extra -> 'mistral_usage_snapshot') = 'object'
++				THEN extra -> 'mistral_usage_snapshot' END, '{}'::jsonb)
 +		FROM accounts
 +		WHERE id = $1 AND deleted_at IS NULL
 +		FOR NO KEY UPDATE
-+	`, []any{account.ID}, &locked.Platform, &locked.Type, &credentialsJSON, &locked.ProxyID)
++	`, []any{account.ID}, &locked.Platform, &locked.Type, &credentialsJSON, &locked.ProxyID, &snapshotJSON)
 +	if errors.Is(err, sql.ErrNoRows) {
-+		return service.ErrAccountNotFound
++		return nil, service.ErrAccountNotFound
 +	}
 +	if err != nil {
-+		return err
++		return nil, err
 +	}
 +	if len(credentialsJSON) > 0 {
 +		if err := json.Unmarshal(credentialsJSON, &locked.Credentials); err != nil {
-+			return err
++			return nil, err
 +		}
 +	}
 +	if locked.ProxyID != nil && account.ProxyID != nil && *locked.ProxyID == *account.ProxyID {
 +		locked.Proxy = account.Proxy
 +	}
 +	if service.MistralQuotaConnectionKey(locked) != snapshot.ConnectionKey {
-+		return service.ErrMistralQuotaSnapshotStale
++		return nil, service.ErrMistralQuotaSnapshotStale
 +	}
-+	values := make(map[string]any, len(snapshot.Updates))
-+	removals := make([]string, 0, len(snapshot.Updates))
-+	for key, value := range snapshot.Updates {
-+		if value == nil {
-+			removals = append(removals, key)
++	var current map[string]any
++	if err := json.Unmarshal(snapshotJSON, &current); err != nil {
++		return nil, err
++	}
++	saved := copyJSONMap(current)
++	for wallet, delta := range snapshot.Updates {
++		old, _ := current[wallet].(map[string]any)
++		fields := copyJSONMap(old)
++		if fields == nil {
++			fields = make(map[string]any, len(delta))
++		}
++		for key, value := range delta {
++			if value == nil {
++				delete(fields, key)
++			} else {
++				fields[key] = value
++			}
++		}
++		if len(fields) == 0 {
++			delete(saved, wallet)
 +		} else {
-+			values[key] = value
++			saved[wallet] = fields
 +		}
 +	}
-+	payload, err := json.Marshal(values)
++	saved["updated_at"] = snapshot.ObservedAt.UTC().Format(time.RFC3339Nano)
++	payload, err := json.Marshal(saved)
 +	if err != nil {
-+		return err
++		return nil, err
 +	}
 +	recovered := make([]string, 0, len(snapshot.RecoveredWallets))
 +	for _, wallet := range snapshot.RecoveredWallets {
@@ -284,26 +452,29 @@ index 0000000..7ecb21d
 +		SET extra = (
 +			SELECT CASE
 +				WHEN jsonb_typeof(_e.e -> 'model_rate_limits') IS DISTINCT FROM 'object' THEN _e.e
-+				WHEN (_e.e -> 'model_rate_limits') - $5::text[] = '{}'::jsonb THEN _e.e - 'model_rate_limits'
-+				ELSE jsonb_set(_e.e, '{model_rate_limits}', (_e.e -> 'model_rate_limits') - $5::text[])
++				WHEN (_e.e -> 'model_rate_limits') - $4::text[] = '{}'::jsonb THEN _e.e - 'model_rate_limits'
++				ELSE jsonb_set(_e.e, '{model_rate_limits}', (_e.e -> 'model_rate_limits') - $4::text[])
 +			END
-+			FROM (SELECT ((CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END) || $2::jsonb) - $4::text[] AS e) _e
++			FROM (SELECT jsonb_set(CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END, '{mistral_usage_snapshot}', $2::jsonb, true) AS e) _e
 +		)
 +		WHERE id = $1
 +			AND deleted_at IS NULL
-+			AND COALESCE(NULLIF(extra ->> 'mistral_usage_updated_at', '')::timestamptz, 'epoch'::timestamptz) < $3::timestamptz
-+	`, account.ID, string(payload), snapshot.ObservedAt.UTC(), pq.Array(removals), pq.Array(recovered))
++			AND COALESCE(NULLIF(extra #>> '{mistral_usage_snapshot,updated_at}', '')::timestamptz, 'epoch'::timestamptz) < $3::timestamptz
++	`, account.ID, string(payload), snapshot.ObservedAt.UTC(), pq.Array(recovered))
 +	if err != nil {
-+		return err
++		return nil, err
 +	}
 +	affected, err := result.RowsAffected()
 +	if err != nil {
-+		return err
++		return nil, err
 +	}
 +	if affected == 0 {
-+		return service.ErrMistralQuotaSnapshotStale
++		return nil, service.ErrMistralQuotaSnapshotStale
 +	}
-+	return enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, nil)
++	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, nil); err != nil {
++		return nil, err
++	}
++	return saved, nil
 +}
 +
 +// ClearMistralQuotaState removes the Mistral managed keys and all model rate
@@ -314,7 +485,7 @@ index 0000000..7ecb21d
 +	}
 +	client := clientFromContext(ctx, r.client)
 +	result, err := client.ExecContext(ctx,
-+		"UPDATE accounts SET extra = ((CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END) - "+mistralManagedExtraKeysSQLArray+") - 'model_rate_limits', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
++		"UPDATE accounts SET extra = ((CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END) - '"+service.MistralUsageSnapshotKey+"') - 'model_rate_limits', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
 +		id)
 +	if err != nil {
 +		return err
@@ -332,43 +503,109 @@ index 0000000..7ecb21d
 +	r.syncSchedulerAccountSnapshot(ctx, id)
 +	return nil
 +}
+diff --git a/backend/internal/repository/proxy_repo.go b/backend/internal/repository/proxy_repo.go
+index ecf5eb7..a976568 100644
+--- a/backend/internal/repository/proxy_repo.go
++++ b/backend/internal/repository/proxy_repo.go
+@@ -221,7 +221,47 @@ func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID i
+ 	return identity, rows.Err()
+ }
+
++var clearMistralProxyQuotaSQL = `
++	UPDATE accounts
++	SET extra = ` + mistralQuotaCleanupSQL("extra") + `, updated_at = NOW()
++	WHERE proxy_id = $1
++		AND platform = 'mistral'
++		AND type = 'apikey'
++		AND deleted_at IS NULL
++		AND (extra ? '` + service.MistralUsageSnapshotKey + `'
++			OR (jsonb_typeof(extra -> 'model_rate_limits') = 'object'
++				AND (extra -> 'model_rate_limits') ?| ` + mistralRateLimitScopeKeysSQLArray + `))`
++
++func invalidateMistralProxyQuotaState(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
++	rows, err := exec.QueryContext(ctx, clearMistralProxyQuotaSQL+" RETURNING id", proxyID)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = rows.Close() }()
++	var accountIDs []int64
++	for rows.Next() {
++		var accountID int64
++		if err := rows.Scan(&accountID); err != nil {
++			return nil, err
++		}
++		accountIDs = append(accountIDs, accountID)
++	}
++	return accountIDs, rows.Err()
++}
++
++func clearExpiredProxyMistralQuotaState(ctx context.Context, exec sqlExecutor, proxyID int64, target *int64) error {
++	if target != nil && *target == proxyID {
++		return nil
++	}
++	_, err := exec.ExecContext(ctx, clearMistralProxyQuotaSQL, proxyID)
++	return err
++}
++
+ func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
++	mistralAccountIDs, err := invalidateMistralProxyQuotaState(ctx, exec, proxyID)
++	if err != nil {
++		return nil, err
++	}
+ 	rows, err := exec.QueryContext(ctx, `
+ 		UPDATE accounts
+ 		SET extra = COALESCE(extra, '{}'::jsonb)
+@@ -249,7 +289,7 @@ func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyI
+ 		return nil, err
+ 	}
+ 	defer func() { _ = rows.Close() }()
+-	accountIDs := make([]int64, 0)
++	accountIDs := mistralAccountIDs
+ 	for rows.Next() {
+ 		var accountID int64
+ 		if err := rows.Scan(&accountID); err != nil {
+@@ -758,6 +798,9 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
+ 		}
+ 		return nil, nil
+ 	}
++	if err := clearExpiredProxyMistralQuotaState(ctx, exec, proxyID, target); err != nil {
++		return nil, err
++	}
+ 	var rows *sql.Rows
+ 	// Match the current proxy even after an earlier fallback. Keep the first
+ 	// origin so manual revert still restores the originally assigned proxy.
 diff --git a/backend/internal/repository/scheduler_cache.go b/backend/internal/repository/scheduler_cache.go
-index b9dce0d..e834eb2 100644
+index 7fcee62..52193ab 100644
 --- a/backend/internal/repository/scheduler_cache.go
 +++ b/backend/internal/repository/scheduler_cache.go
-@@ -1574,6 +1574,9 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
- 			metadata.Credentials["subscription_tier"] = tier
+@@ -1580,6 +1580,9 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
  		}
+ 		metadata.Extra[service.CodexVideoReadBridgeExtraKey] = *override
  	}
 +	if account.Platform == service.PlatformMistral {
 +		projectMistralSchedulerMetadata(&metadata, account)
 +	}
  	return metadata
  }
- 
+
 diff --git a/backend/internal/service/admin_account.go b/backend/internal/service/admin_account.go
-index 98d7599..1db2230 100644
+index c3399bf..9aa1c45 100644
 --- a/backend/internal/service/admin_account.go
 +++ b/backend/internal/service/admin_account.go
-@@ -156,6 +156,12 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
+@@ -154,6 +154,7 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
+ 	"codex_7d_reset_after_seconds":         {},
+ 	"codex_7d_window_minutes":              {},
  	"codex_7d_reset_at":                    {},
++	MistralUsageSnapshotKey:                {},
  }
- 
-+func init() {
-+	for _, key := range MistralManagedExtraKeys {
-+		duplicateAccountDiscardedExtraKeys[key] = struct{}{}
-+	}
-+}
-+
+
  func duplicateAccountExtra(value map[string]any) (map[string]any, error) {
- 	cloned, err := cloneAccountJSONMap(value)
- 	if err != nil {
-@@ -524,6 +530,12 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
+@@ -527,6 +528,12 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
  		Schedulable: true,
  	}
  	groupSync := input.GroupSyncEnabled != nil && *input.GroupSyncEnabled
 +	if account.Platform == PlatformMistral {
-+		StripMistralManagedExtra(account.Extra, false)
++		delete(account.Extra, MistralUsageSnapshotKey)
 +		if _, _, err := mistralAccountSettings(account); err != nil {
 +			return nil, err
 +		}
@@ -376,7 +613,7 @@ index 98d7599..1db2230 100644
  	if groupSync && input.ProbeEnabled != nil && !*input.ProbeEnabled {
  		return nil, ErrUpstreamBillingGroupSyncRequiresProbe
  	}
-@@ -753,6 +765,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+@@ -757,6 +764,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
  		}
  	}
  	wasOveragesEnabled := account.IsOveragesEnabled()
@@ -384,36 +621,35 @@ index 98d7599..1db2230 100644
 +	if account.Platform == PlatformMistral {
 +		beforeMistral = &Account{Platform: account.Platform, Type: account.Type, Credentials: maps.Clone(account.Credentials), ProxyID: account.ProxyID}
 +	}
- 
+
  	if input.Name != "" {
  		account.Name = input.Name
-@@ -810,6 +826,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+@@ -814,6 +825,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
  		delete(normalizedExtra, OllamaCloudUsageSnapshotExtraKey)
  		delete(normalizedExtra, OpenCodeGoUsageAutoRefreshExtraKey)
  		delete(normalizedExtra, OpenCodeGoUsageSnapshotExtraKey)
-+		for _, key := range MistralManagedExtraKeys {
-+			delete(normalizedExtra, key)
-+			if account.Platform == PlatformMistral && account.Extra[key] != nil {
-+				normalizedExtra[key] = account.Extra[key]
-+			}
++		delete(normalizedExtra, MistralUsageSnapshotKey)
++		if account.Platform == PlatformMistral && account.Extra[MistralUsageSnapshotKey] != nil {
++			normalizedExtra[MistralUsageSnapshotKey] = account.Extra[MistralUsageSnapshotKey]
 +		}
  		// 目录观察和能力 metadata 只由同步写入。表单里的旧值或注入值不能进入本次更新。
  		delete(normalizedExtra, grokObservedModelsExtraKey)
  		delete(normalizedExtra, UpstreamModelMetadataExtraKey)
-@@ -940,6 +962,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+@@ -944,6 +959,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
  			delete(account.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
  			delete(account.Extra, OpenCodeGoUsageSnapshotExtraKey)
  		}
 +		if account.Platform == PlatformMistral && (account.Type != AccountTypeAPIKey || !mistralAccountIdentitySame(beforeMistral, account)) {
-+			StripMistralManagedExtra(account.Extra, true)
++			delete(account.Extra, MistralUsageSnapshotKey)
++			StripMistralModelRateLimits(account.Extra)
 +		}
  	}
  	if account.Extra != nil && !isOpenAIAutoResetCreditAccount(account) {
  		stripOpenAIAutoResetCreditManagedExtra(account.Extra, true)
-@@ -1029,6 +1054,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+@@ -1033,6 +1052,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
  		}
  	}
- 
+
 +	if account.Platform == PlatformMistral {
 +		if _, _, err := mistralAccountSettings(account); err != nil {
 +			return nil, err
@@ -422,11 +658,11 @@ index 98d7599..1db2230 100644
  	billingSettingsAppliedAtomically := false
  	updater := s.accountBillingRepo
  	if updater == nil {
-@@ -1159,6 +1189,16 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
+@@ -1166,6 +1190,16 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
  			}
  		}
  	}
-+	StripMistralManagedExtra(updates, false)
++	delete(updates, MistralUsageSnapshotKey)
 +	if _, exists := updates["allow_api_fallback"]; exists {
 +		account, err := loadAccount()
 +		if err != nil {
@@ -439,15 +675,15 @@ index 98d7599..1db2230 100644
  	if len(updates) == 0 {
  		return nil
  	}
-@@ -1198,6 +1238,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
+@@ -1211,6 +1245,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
  	if len(input.AccountIDs) == 0 {
  		return result, nil
  	}
-+	StripMistralManagedExtra(input.Extra, false)
++	delete(input.Extra, MistralUsageSnapshotKey)
  	if input.GroupIDs != nil {
  		if err := s.validateGroupIDsExist(ctx, *input.GroupIDs); err != nil {
  			return nil, err
-@@ -1237,6 +1278,15 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
+@@ -1250,6 +1285,15 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
  		}
  		result.LongContextInheritedCount = inheritedCount
  	}
@@ -463,7 +699,7 @@ index 98d7599..1db2230 100644
  	if input.ProbeEnabled != nil {
  		for _, accountID := range input.AccountIDs {
  			account, ok := targetsByID[accountID]
-@@ -1962,6 +2012,9 @@ func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) erro
+@@ -1991,6 +2035,9 @@ func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) erro
  		return infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_NO_QUOTA_RESET",
  			"cannot reset quota for a spark shadow account; manage it on the parent account")
  	}
@@ -472,12 +708,619 @@ index 98d7599..1db2230 100644
 +	}
  	return s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id)
  }
- 
+
+diff --git a/backend/internal/service/channel_monitor_const.go b/backend/internal/service/channel_monitor_const.go
+index 36af368..1ad5ba5 100644
+--- a/backend/internal/service/channel_monitor_const.go
++++ b/backend/internal/service/channel_monitor_const.go
+@@ -73,6 +73,7 @@ const (
+ 	// MonitorProviderOllamaCloud：官方提供 OpenAI 兼容 /v1/chat/completions，
+ 	// 探活复用通用 OpenAI 兼容 adapter（与国产 3 家同构）。
+ 	MonitorProviderOllamaCloud = "ollama_cloud"
++	MonitorProviderMistral     = "mistral"
+
+ 	// MonitorCheckMode 检测模式（channel_monitors.check_mode）。
+ 	//   probe       - LLM 探活（默认，原有行为）
+@@ -155,10 +156,10 @@ var (
+ 		"CHANNEL_MONITOR_NOT_FOUND", "channel monitor not found",
+ 	)
+ 	ErrChannelMonitorInvalidProvider = infraerrors.BadRequest(
+-		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/gemini/grok/antigravity/kimi/zhipu/deepseek/minimax/ollama_cloud",
++		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/gemini/grok/antigravity/kimi/zhipu/deepseek/minimax/ollama_cloud/mistral",
+ 	)
+ 	ErrChannelMonitorInvalidCheckMode = infraerrors.BadRequest(
+-		"CHANNEL_MONITOR_INVALID_CHECK_MODE", "check_mode must be one of probe/quota/quota_probe; antigravity only supports quota",
++		"CHANNEL_MONITOR_INVALID_CHECK_MODE", "check_mode must be one of probe/quota/quota_probe; antigravity and mistral only support quota",
+ 	)
+ 	ErrChannelMonitorAccountRequired = infraerrors.BadRequest(
+ 		"CHANNEL_MONITOR_ACCOUNT_REQUIRED", "account_id is required for quota-based check_mode",
+diff --git a/backend/internal/service/channel_monitor_quota_fetcher.go b/backend/internal/service/channel_monitor_quota_fetcher.go
+index 551c47a..dcbfb0f 100644
+--- a/backend/internal/service/channel_monitor_quota_fetcher.go
++++ b/backend/internal/service/channel_monitor_quota_fetcher.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"log/slog"
+ 	"math"
++	"net/http"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -26,8 +27,8 @@ import (
+ //     （zhipu payg 无公开余额端点，探测会返回该错误，原样透出）
+ //   - ollama_cloud → 账号 extra 里的官方用量快照（OllamaCloudUsageService 随请求
+ //     活动被动维护，此处只读取、不实时探测；数据可能陈旧，FetchedAt 如实透出）
+-// 数据源统一接受已加载的 *Account：fetchUncached 路由前 GetByID 一次并传下去，
+-// 下游服务不再各自重载（每次 GetByID 含 proxies/groups 联查）。
++// Fetch loads the linked account before cache lookup. Mistral also checks
++// the current identity after the probe and before cache publication.
+ //
+ // Fetch 永不返回 error：所有失败都降级为 Success=false 的快照照常入库，
+ // 由 deriveQuotaCheckResult 推导为 failed/error 状态。
+@@ -74,8 +75,9 @@ type ChannelMonitorQuotaFetcher struct {
+ }
+
+ type monitorQuotaCacheEntry struct {
+-	snapshot *domain.MonitorQuotaSnapshot
+-	expiry   time.Time
++	snapshot    *domain.MonitorQuotaSnapshot
++	expiry      time.Time
++	identityKey string
+ }
+
+ // NewChannelMonitorQuotaFetcher 构造配额抓取器。
+@@ -126,6 +128,20 @@ func (f *ChannelMonitorQuotaFetcher) LoadAccount(ctx context.Context, id int64)
+ 	return f.accounts.GetByID(ctx, id)
+ }
+
++func mistralMonitorQuotaIdentityKey(account *Account) string {
++	if account == nil {
++		return "missing"
++	}
++	if account.Platform != domain.PlatformMistral {
++		return ""
++	}
++	_, allowAPIFallback, err := mistralParseOfficialAccount(account)
++	if err != nil {
++		return "invalid"
++	}
++	return MistralQuotaConnectionKey(account) + ":fallback=" + strconv.FormatBool(allowAPIFallback)
++}
++
+ // Fetch 抓取账号的最新配额快照。永不返回 error：失败降级为
+ // Success=false 快照（Error 带摘要），保证检测历史的时间线连续。
+ func (f *ChannelMonitorQuotaFetcher) Fetch(ctx context.Context, accountID int64) *domain.MonitorQuotaSnapshot {
+@@ -135,16 +151,28 @@ func (f *ChannelMonitorQuotaFetcher) Fetch(ctx context.Context, accountID int64)
+ 	}
+
+ 	now := time.Now()
++	if ctx.Err() != nil {
++		return quotaErrorSnapshot("usage", "context canceled", now)
++	}
+
+-	if cached, ok := f.cachedSnapshot(accountID, now); ok {
++	account, err := f.LoadAccount(ctx, accountID)
++	if err != nil {
++		slog.Warn("channel_monitor: load linked account failed", "account_id", accountID, "error", err)
++		account = nil
++	}
++	identityKey := mistralMonitorQuotaIdentityKey(account)
++	if cached, ok := f.cachedSnapshot(accountID, identityKey, now); ok {
+ 		return cached
+ 	}
+
+ 	// singleflight 合并同账号并发抓取；脱离调用方 ctx（仿 CN 配额服务），
+ 	// 避免某个监控的取消波及共享同一账号的其他监控。
+ 	key := "monitor-quota:" + strconv.FormatInt(accountID, 10)
++	if identityKey != "" {
++		key += ":" + identityKey
++	}
+ 	ch := f.flight.DoChan(key, func() (any, error) {
+-		return f.fetchShared(accountID), nil
++		return f.fetchShared(accountID, account), nil
+ 	})
+ 	select {
+ 	case <-ctx.Done():
+@@ -158,60 +186,71 @@ func (f *ChannelMonitorQuotaFetcher) Fetch(ctx context.Context, accountID int64)
+ 	}
+ }
+
+-// fetchShared 是 singleflight 的执行体：抓取一次并写入缓存，结果由同一 key 上
+-// 所有等待者共享。
+-//
+-// 开头必须重查缓存。Fetch 顶部的 cachedSnapshot 与下面的 flight.DoChan 之间有一个
+-// 窗口：期间另一个 goroutine 的 flight 可能已经跑完、写好缓存，并且它的 singleflight
+-// key 也已被摘掉，于是本 goroutine 不会并入那次飞行，而是另起一个新的、对同一账号
+-// 再打一次上游——正是 singleflight 要消除的那种重复查询。
+-//
+-// 这次重查一定命中，所以合并是确定的而不是尽力而为：storeSnapshot 发生在本函数
+-// 返回之前，而 singleflight 删 key 发生在返回之后，因此「能新起一次飞行」必然蕴含
+-// 「上一次的快照已经可见」。
+-func (f *ChannelMonitorQuotaFetcher) fetchShared(accountID int64) *domain.MonitorQuotaSnapshot {
+-	if cached, ok := f.cachedSnapshot(accountID, time.Now()); ok {
+-		return cached
+-	}
++// fetchShared owns the flight deadline. Recheck the cache before the probe
++// and the current account identity before publishing a Mistral result.
++func (f *ChannelMonitorQuotaFetcher) fetchShared(accountID int64, preloaded ...*Account) *domain.MonitorQuotaSnapshot {
+ 	fetchCtx, cancel := context.WithTimeout(context.Background(), monitorQuotaFetchTimeout)
+ 	defer cancel()
+-	snapshot := f.fetchUncached(fetchCtx, accountID, time.Now())
++	var account *Account
++	var err error
++	if len(preloaded) == 1 {
++		account = preloaded[0]
++	} else if account, err = f.LoadAccount(fetchCtx, accountID); err != nil {
++		account = nil
++	}
++	identityKey := mistralMonitorQuotaIdentityKey(account)
++	now := time.Now()
++	if cached, ok := f.cachedSnapshot(accountID, identityKey, now); ok {
++		return cached
++	}
++	snapshot := f.fetchUncached(fetchCtx, accountID, now, account)
++	if account != nil && account.Platform == domain.PlatformMistral {
++		latest, err := f.LoadAccount(fetchCtx, accountID)
++		if err != nil || identityKey == "invalid" || mistralMonitorQuotaIdentityKey(latest) != identityKey {
++			if snapshot.CredentialInvalid {
++				return snapshot
++			}
++			return quotaErrorSnapshot("mistral_quota", "Mistral account identity changed or could not be verified", now)
++		}
++	}
+ 	// 失败也进短 TTL 负缓存：凭据失效/故障期间不必每次调度都打上游。
+ 	ttl := monitorQuotaFetchCacheTTL
+ 	if !snapshot.Success {
+ 		ttl = monitorQuotaErrorCacheTTL
+ 	}
+-	f.storeSnapshot(accountID, snapshot, time.Now().Add(ttl))
++	f.storeSnapshot(accountID, identityKey, snapshot, time.Now().Add(ttl))
+ 	return snapshot
+ }
+
+-func (f *ChannelMonitorQuotaFetcher) cachedSnapshot(accountID int64, now time.Time) (*domain.MonitorQuotaSnapshot, bool) {
++func (f *ChannelMonitorQuotaFetcher) cachedSnapshot(accountID int64, identityKey string, now time.Time) (*domain.MonitorQuotaSnapshot, bool) {
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
+ 	entry, ok := f.cache[accountID]
+-	if !ok || now.After(entry.expiry) {
++	if !ok || now.After(entry.expiry) || entry.identityKey != identityKey {
+ 		return nil, false
+ 	}
+ 	return entry.snapshot, true
+ }
+
+-func (f *ChannelMonitorQuotaFetcher) storeSnapshot(accountID int64, snapshot *domain.MonitorQuotaSnapshot, expiry time.Time) {
++func (f *ChannelMonitorQuotaFetcher) storeSnapshot(accountID int64, identityKey string, snapshot *domain.MonitorQuotaSnapshot, expiry time.Time) {
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
+-	f.cache[accountID] = monitorQuotaCacheEntry{snapshot: snapshot, expiry: expiry}
++	f.cache[accountID] = monitorQuotaCacheEntry{snapshot: snapshot, expiry: expiry, identityKey: identityKey}
+ }
+
+-func (f *ChannelMonitorQuotaFetcher) fetchUncached(ctx context.Context, accountID int64, now time.Time) *domain.MonitorQuotaSnapshot {
++func (f *ChannelMonitorQuotaFetcher) fetchUncached(ctx context.Context, accountID int64, now time.Time, preloaded ...*Account) *domain.MonitorQuotaSnapshot {
+ 	if f == nil {
+ 		return quotaErrorSnapshot("usage", "quota fetcher is not configured", now)
+ 	}
+
+-	account, err := f.LoadAccount(ctx, accountID)
++	var account *Account
++	var err error
++	if len(preloaded) == 1 {
++		account = preloaded[0]
++	} else {
++		account, err = f.LoadAccount(ctx, accountID)
++	}
+ 	if err != nil || account == nil {
+-		// FK ON DELETE SET NULL 后 account_id 可能为空/失效；显式报「账号未关联」，
+-		// 推导为 degraded（配置问题，不是渠道故障）。
+-		slog.Warn("channel_monitor: load linked account failed",
+-			"account_id", accountID, "error", err)
+ 		return quotaErrorSnapshot("usage", "linked account not found", now)
+ 	}
+
+@@ -228,6 +267,12 @@ func (f *ChannelMonitorQuotaFetcher) fetchUncached(ctx context.Context, accountI
+ 		return f.fetchCNQuota(ctx, account, now)
+ 	case domain.PlatformOllamaCloud:
+ 		return f.fetchOllamaCloudQuota(account, now)
++	case domain.PlatformMistral:
++		mode, allowAPIFallback, err := mistralParseOfficialAccount(account)
++		if err != nil {
++			return quotaErrorSnapshot("mistral_quota", err.Error(), now)
++		}
++		return f.fetchMistralQuota(ctx, account, mode, allowAPIFallback, now)
+ 	default:
+ 		return f.fetchUsage(ctx, account, now)
+ 	}
+@@ -585,6 +630,151 @@ func formatOllamaCloudFetchedAt(t *time.Time) string {
+ 	return t.UTC().Format(time.RFC3339)
+ }
+
++func (f *ChannelMonitorQuotaFetcher) fetchMistralQuota(ctx context.Context, account *Account, mode string, allowAPIFallback bool, now time.Time) *domain.MonitorQuotaSnapshot {
++	const source = "mistral_quota"
++	if f.cnQuota == nil {
++		return quotaErrorSnapshot(source, "cn quota service is not configured", now)
++	}
++	expectedConnectionKey := MistralQuotaConnectionKey(account)
++	result, err := f.cnQuota.QueryUsageForAccount(ctx, account)
++	isAuthFailure := func(code int) bool {
++		return code == http.StatusUnauthorized || code == http.StatusForbidden
++	}
++	var obs *MistralQuotaSnapshot
++	if result != nil {
++		obs = result.mistralObservation
++	}
++	if (obs != nil && (isAuthFailure(obs.BudgetStatusCode) || isAuthFailure(obs.SubscriptionStatusCode))) ||
++		(obs == nil && result != nil && isAuthFailure(result.StatusCode)) {
++		return &domain.MonitorQuotaSnapshot{
++			Source:            source,
++			Success:           false,
++			CredentialInvalid: true,
++			Error:             truncateMessage(sanitizeErrorMessage(redactMistralText(account, firstNonEmpty(result.Error, "Mistral authentication failed")))),
++			FetchedAt:         now,
++		}
++	}
++	if err != nil {
++		return quotaErrorSnapshot(source, redactMistralText(account, err.Error()), now)
++	}
++	if result == nil {
++		return quotaErrorSnapshot(source, "mistral quota probe returned no data", now)
++	}
++	if obs == nil {
++		return quotaErrorSnapshot(source, redactMistralText(account, firstNonEmpty(result.Error, "mistral quota observation missing")), now)
++	}
++	if obs.BudgetStatusCode != http.StatusOK {
++		return quotaErrorSnapshot(source, fmt.Sprintf("mistral budget endpoint returned HTTP %d", obs.BudgetStatusCode), now)
++	}
++	if obs.SubscriptionStatusCode != http.StatusOK {
++		return quotaErrorSnapshot(source, fmt.Sprintf("mistral subscription endpoint returned HTTP %d", obs.SubscriptionStatusCode), now)
++	}
++	if !obs.BudgetParsed || !obs.SubscriptionParsed {
++		return quotaErrorSnapshot(source, redactMistralText(account, firstNonEmpty(result.Error, "mistral billing response invalid")), now)
++	}
++	if obs.ConnectionKey != expectedConnectionKey || !result.Success || !result.Persisted {
++		return quotaErrorSnapshot(source, redactMistralText(account, firstNonEmpty(result.Error, "mistral quota snapshot was not persisted")), now)
++	}
++
++	readWallet := func(wallet string) (used, initial float64, resetAt string, payg *bool, ok bool) {
++		fields, exists := obs.Updates[wallet]
++		if !exists {
++			return 0, 0, "", nil, false
++		}
++		used, usedOK := fields["used_percent"].(float64)
++		initial, initialOK := fields["initial_budget"].(float64)
++		if !usedOK || !initialOK {
++			return 0, 0, "", nil, false
++		}
++		resetAt, _ = fields["reset_at"].(string)
++		if paygVal, hasPayg := fields["payg_enabled"].(bool); hasPayg {
++			v := paygVal
++			payg = &v
++		}
++		return used, initial, resetAt, payg, true
++	}
++	buildTier := func(wallet string, used, initial float64, resetAt string, payg *bool) domain.MonitorQuotaTier {
++		tier := domain.MonitorQuotaTier{
++			Window:      wallet,
++			UsedPercent: used,
++			ResetAt:     resetAt,
++		}
++		if initial <= 0 {
++			tier.NoBudget = true
++			tier.PaygEnabled = payg
++		}
++		return tier
++	}
++	walletAvailable := func(used, initial float64, payg *bool) (available, high bool) {
++		paygOn := payg != nil && *payg
++		if initial <= 0 {
++			return paygOn, false
++		}
++		if used >= 100 {
++			return paygOn, paygOn
++		}
++		return true, used >= monitorQuotaDegradedUsedPercent
++	}
++
++	var (
++		tiers          []domain.MonitorQuotaTier
++		degradedReason string
++	)
++	if mode == AccountModePayG {
++		apiUsed, apiInitial, apiReset, apiPayg, ok := readWallet("api")
++		if !ok {
++			return quotaErrorSnapshot(source, "mistral api wallet data is missing", now)
++		}
++		tiers = []domain.MonitorQuotaTier{buildTier("api", apiUsed, apiInitial, apiReset, apiPayg)}
++		avail, high := walletAvailable(apiUsed, apiInitial, apiPayg)
++		switch {
++		case !avail && apiInitial <= 0:
++			degradedReason = "no budget on api wallet without payg"
++		case !avail:
++			degradedReason = fmt.Sprintf("quota exhausted: api at %s%%", strconv.FormatFloat(apiUsed, 'f', 1, 64))
++		case high:
++			degradedReason = fmt.Sprintf("quota high: api at %s%%", strconv.FormatFloat(apiUsed, 'f', 1, 64))
++		}
++	} else {
++		vibeUsed, vibeInitial, vibeReset, vibePayg, ok := readWallet("vibe")
++		if !ok {
++			return quotaErrorSnapshot(source, "mistral vibe wallet data is missing", now)
++		}
++		tiers = []domain.MonitorQuotaTier{buildTier("vibe", vibeUsed, vibeInitial, vibeReset, vibePayg)}
++		vibeAvail, vibeHigh := walletAvailable(vibeUsed, vibeInitial, vibePayg)
++		var apiAvail bool
++		if allowAPIFallback {
++			apiUsed, apiInitial, apiReset, apiPayg, apiOK := readWallet("api")
++			if !apiOK {
++				return quotaErrorSnapshot(source, "mistral api wallet data is missing", now)
++			}
++			tiers = append(tiers, buildTier("api", apiUsed, apiInitial, apiReset, apiPayg))
++			apiAvail, _ = walletAvailable(apiUsed, apiInitial, apiPayg)
++		}
++		switch {
++		case vibeAvail && vibeHigh:
++			degradedReason = fmt.Sprintf("quota high: vibe at %s%%", strconv.FormatFloat(vibeUsed, 'f', 1, 64))
++		case !vibeAvail && apiAvail:
++			degradedReason = "vibe wallet unavailable; using api fallback"
++		case !vibeAvail && vibeInitial <= 0:
++			degradedReason = "no budget on vibe wallet without payg"
++		case !vibeAvail:
++			degradedReason = fmt.Sprintf("quota exhausted: vibe at %s%%", strconv.FormatFloat(vibeUsed, 'f', 1, 64))
++		}
++	}
++	fetchedAt := obs.ObservedAt
++	if fetchedAt.IsZero() {
++		fetchedAt = now
++	}
++	return &domain.MonitorQuotaSnapshot{
++		Source:         source,
++		Success:        true,
++		Tiers:          tiers,
++		DegradedReason: degradedReason,
++		FetchedAt:      fetchedAt,
++	}
++}
++
+ // quotaErrorSnapshot 构造统一错误快照。
+ func quotaErrorSnapshot(source, message string, now time.Time) *domain.MonitorQuotaSnapshot {
+ 	return &domain.MonitorQuotaSnapshot{
+@@ -676,6 +866,9 @@ func deriveQuotaCheckResult(snapshot *domain.MonitorQuotaSnapshot, model string,
+ // quotaDegradedHint 生成 degraded 的 message（指出触发告警的窗口/余额）；
+ // 空串表示无告警。
+ func quotaDegradedHint(snapshot *domain.MonitorQuotaSnapshot) string {
++	if snapshot.Source == "mistral_quota" {
++		return snapshot.DegradedReason
++	}
+ 	for _, tier := range snapshot.Tiers {
+ 		if tier.UsedPercent >= monitorQuotaDegradedUsedPercent {
+ 			name := tier.Window
+diff --git a/backend/internal/service/channel_monitor_validate.go b/backend/internal/service/channel_monitor_validate.go
+index 1c78877..fb6df08 100644
+--- a/backend/internal/service/channel_monitor_validate.go
++++ b/backend/internal/service/channel_monitor_validate.go
+@@ -24,6 +24,7 @@ var monitorProviders = map[string]struct{}{
+ 	MonitorProviderDeepseek:    {},
+ 	MonitorProviderMiniMax:     {},
+ 	MonitorProviderOllamaCloud: {},
++	MonitorProviderMistral:     {},
+ }
+
+ // probeCapableProviders 支持探活（probe / quota_probe）的 provider。
+@@ -227,6 +228,11 @@ func monitorAccountQuotaCapability(account *Account) error {
+ 			return ErrChannelMonitorAccountNotSupportable
+ 		}
+ 		return nil
++	case PlatformMistral:
++		if !mistralOfficialAccountEligible(account) {
++			return ErrChannelMonitorAccountNotSupportable
++		}
++		return nil
+ 	case PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax:
+ 		if account.IsCodingPlan() {
+ 			if p := account.GetCodingPlanProvider(); p != PlatformKimi && p != PlatformZhipu && p != PlatformMiniMax {
+diff --git a/backend/internal/service/cn_provider_balance_check_service.go b/backend/internal/service/cn_provider_balance_check_service.go
+index 30ef0bd..1f4c76e 100644
+--- a/backend/internal/service/cn_provider_balance_check_service.go
++++ b/backend/internal/service/cn_provider_balance_check_service.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"log"
++	"net/http"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -17,7 +18,10 @@ type cnQuotaProber interface {
+ }
+
+ // cnQuotaProbeConcurrency 周期任务并发探测额度账号的并发度。
+-const cnQuotaProbeConcurrency = 4
++const (
++	cnQuotaProbeConcurrency = 4
++	mistralProbeBackoff     = 15 * time.Minute
++)
+
+ // CNProviderBalanceCheckService 周期性探测国产供应商账号：
+ //   - payg（按量付费）：余额低于阈值则临时停调，恢复则清除（仅清除本服务写入的停调）；
+@@ -30,14 +34,17 @@ const cnQuotaProbeConcurrency = 4
+ // Command Code 账号一次探测同时刷新窗口快照与积分余额，积分低于阈值时同样临时停调。
+ // Cline 账号同样一次探测刷新 ClinePass 窗口与积分，只冷却用完的一边（见 cline_usage.go）。
+ type CNProviderBalanceCheckService struct {
+-	accountRepo    AccountRepository
+-	balanceService *CNProviderBalanceService
+-	quotaService   cnQuotaProber
+-	cfg            *config.Config
+-	interval       time.Duration
+-	stopCh         chan struct{}
+-	stopOnce       sync.Once
+-	wg             sync.WaitGroup
++	accountRepo           AccountRepository
++	balanceService        *CNProviderBalanceService
++	quotaService          cnQuotaProber
++	cfg                   *config.Config
++	interval              time.Duration
++	stopCh                chan struct{}
++	stopOnce              sync.Once
++	wg                    sync.WaitGroup
++	mistralMu             sync.Mutex
++	mistralConnectionKeys map[int64]string
++	mistralNextEligibleAt map[int64]time.Time
+ }
+
+ // NewCNProviderBalanceCheckService 构造周期余额/额度检测服务。
+@@ -50,12 +57,14 @@ func NewCNProviderBalanceCheckService(
+ 	interval time.Duration,
+ ) *CNProviderBalanceCheckService {
+ 	return &CNProviderBalanceCheckService{
+-		accountRepo:    accountRepo,
+-		balanceService: balanceService,
+-		quotaService:   quotaService,
+-		cfg:            cfg,
+-		interval:       interval,
+-		stopCh:         make(chan struct{}),
++		accountRepo:           accountRepo,
++		balanceService:        balanceService,
++		quotaService:          quotaService,
++		cfg:                   cfg,
++		interval:              interval,
++		stopCh:                make(chan struct{}),
++		mistralConnectionKeys: make(map[int64]string),
++		mistralNextEligibleAt: make(map[int64]time.Time),
+ 	}
+ }
+
+@@ -258,9 +267,116 @@ func (s *CNProviderBalanceCheckService) collectAccountProbeTargets() []accountPr
+ 			}
+ 		}
+ 	}
++	mistralAccounts, err := s.accountRepo.ListByPlatform(context.Background(), PlatformMistral)
++	if err != nil {
++		log.Printf("[CNBalance] list %s accounts failed: %v", PlatformMistral, err)
++	} else {
++		now := time.Now()
++		activeIDs := make(map[int64]struct{}, len(mistralAccounts))
++		for i := range mistralAccounts {
++			account := &mistralAccounts[i]
++			if !account.IsActive() {
++				continue
++			}
++			activeIDs[account.ID] = struct{}{}
++			if _, _, err := mistralValidatedBillingTargets(s.cfg, account); err != nil {
++				s.clearMistralBackoff(account.ID)
++				continue
++			}
++			if !s.mistralBackoffAllows(account.ID, MistralQuotaConnectionKey(account), now) {
++				continue
++			}
++			targets = append(targets, accountProbeTarget{account: account, check: s.checkMistral})
++		}
++		s.pruneMistralBackoff(activeIDs, now)
++	}
+ 	return targets
+ }
+
++func (s *CNProviderBalanceCheckService) mistralBackoffAllows(accountID int64, connectionKey string, now time.Time) bool {
++	s.mistralMu.Lock()
++	defer s.mistralMu.Unlock()
++	if s.mistralConnectionKeys[accountID] != connectionKey || !now.Before(s.mistralNextEligibleAt[accountID]) {
++		delete(s.mistralConnectionKeys, accountID)
++		delete(s.mistralNextEligibleAt, accountID)
++		return true
++	}
++	return false
++}
++
++func (s *CNProviderBalanceCheckService) recordMistralBackoff(accountID int64, connectionKey string, until time.Time) {
++	s.mistralMu.Lock()
++	defer s.mistralMu.Unlock()
++	s.mistralConnectionKeys[accountID] = connectionKey
++	s.mistralNextEligibleAt[accountID] = until
++}
++
++func (s *CNProviderBalanceCheckService) clearMistralBackoff(accountID int64) {
++	s.mistralMu.Lock()
++	defer s.mistralMu.Unlock()
++	delete(s.mistralConnectionKeys, accountID)
++	delete(s.mistralNextEligibleAt, accountID)
++}
++
++func (s *CNProviderBalanceCheckService) pruneMistralBackoff(activeIDs map[int64]struct{}, now time.Time) {
++	s.mistralMu.Lock()
++	defer s.mistralMu.Unlock()
++	for id, until := range s.mistralNextEligibleAt {
++		if _, active := activeIDs[id]; !active || !now.Before(until) {
++			delete(s.mistralConnectionKeys, id)
++			delete(s.mistralNextEligibleAt, id)
++		}
++	}
++}
++
++func shouldBackoffMistralProbe(result *CNProviderQuotaProbeResult) bool {
++	if result == nil {
++		return false
++	}
++	isBackoffStatus := func(code int) bool {
++		return code == http.StatusUnauthorized || code == http.StatusForbidden || code == http.StatusTooManyRequests
++	}
++	if obs := result.mistralObservation; obs != nil {
++		return isBackoffStatus(obs.BudgetStatusCode) || isBackoffStatus(obs.SubscriptionStatusCode)
++	}
++	return isBackoffStatus(result.StatusCode)
++}
++
++func (s *CNProviderBalanceCheckService) checkMistral(ctx context.Context, account *Account, _ float64) cnBalanceCheckOutcome {
++	if s.quotaService == nil || account == nil {
++		return cnBalanceNoChange
++	}
++	freshAccount, err := s.accountRepo.GetByID(ctx, account.ID)
++	if err != nil || freshAccount == nil || !freshAccount.IsActive() {
++		s.clearMistralBackoff(account.ID)
++		return cnBalanceNoChange
++	}
++	if _, _, err := mistralValidatedBillingTargets(s.cfg, freshAccount); err != nil {
++		s.clearMistralBackoff(freshAccount.ID)
++		return cnBalanceNoChange
++	}
++	connectionKey := MistralQuotaConnectionKey(freshAccount)
++	if !s.mistralBackoffAllows(freshAccount.ID, connectionKey, time.Now()) {
++		return cnBalanceNoChange
++	}
++	result, err := s.quotaService.QueryUsage(ctx, freshAccount.ID)
++	if shouldBackoffMistralProbe(result) {
++		backoffKey := connectionKey
++		if obs := result.mistralObservation; obs != nil && obs.ConnectionKey != "" {
++			backoffKey = obs.ConnectionKey
++		}
++		s.recordMistralBackoff(freshAccount.ID, backoffKey, time.Now().Add(mistralProbeBackoff))
++	}
++	if err != nil {
++		log.Printf("[CNBalance] mistral quota probe account %d failed: %s", freshAccount.ID, redactMistralText(freshAccount, err.Error()))
++		return cnBalanceNoChange
++	}
++	if result != nil && result.Persisted {
++		return cnBalanceCleared
++	}
++	return cnBalanceNoChange
++}
++
+ // checkCommandCode 探测 Command Code 窗口与积分；手动可调度的账号再按积分余额停调 / 恢复。
+ func (s *CNProviderBalanceCheckService) checkCommandCode(ctx context.Context, account *Account, threshold float64) cnBalanceCheckOutcome {
+ 	result, err := s.quotaService.QueryUsage(ctx, account.ID)
 diff --git a/backend/internal/service/cn_provider_quota_service.go b/backend/internal/service/cn_provider_quota_service.go
-index 54a47a6..cf996e3 100644
+index 2acb52f..0bee4ab 100644
 --- a/backend/internal/service/cn_provider_quota_service.go
 +++ b/backend/internal/service/cn_provider_quota_service.go
-@@ -113,10 +113,17 @@ func (s *CNProviderQuotaService) QueryUsageForAccount(ctx context.Context, accou
+@@ -66,6 +66,8 @@ type CNProviderQuotaProbeResult struct {
+
+ 	// Balance 为同一次探测得到的余额（Command Code 积分与窗口同源），其余供应商为空。
+ 	Balance *CNProviderBalanceResult `json:"balance,omitempty"`
++
++	mistralObservation *MistralQuotaSnapshot
+ }
+
+ // CNProviderQuotaService 探测 Kimi / Zhipu / MiniMax Coding Plan、OpenCode Go、
+@@ -113,24 +115,31 @@ func (s *CNProviderQuotaService) QueryUsageForAccount(ctx context.Context, accou
  		return nil, err
  	}
  	key := "cn_quota:" + strconv.FormatInt(account.ID, 10)
@@ -496,7 +1339,25 @@ index 54a47a6..cf996e3 100644
  	})
  	select {
  	case <-ctx.Done():
-@@ -315,6 +322,9 @@ func validateCodingPlanAccount(account *Account) error {
+ 		return nil, ctx.Err()
+ 	case flightResult := <-resultCh:
+-		if flightResult.Err != nil {
+-			return nil, flightResult.Err
+-		}
+ 		result, ok := flightResult.Val.(*CNProviderQuotaProbeResult)
+ 		if !ok || result == nil {
++			if flightResult.Err != nil {
++				return nil, flightResult.Err
++			}
+ 			return nil, infraerrors.New(http.StatusInternalServerError, "CN_QUOTA_PROBE_RESULT_INVALID", "invalid cn provider quota probe result")
+ 		}
+ 		cloned := *result
+-		return &cloned, nil
++		return &cloned, flightResult.Err
+ 	}
+ }
+
+@@ -314,6 +323,9 @@ func validateCodingPlanAccount(account *Account) error {
  	if account == nil {
  		return infraerrors.New(http.StatusNotFound, "CN_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
  	}
@@ -508,15 +1369,15 @@ index 54a47a6..cf996e3 100644
  	}
 diff --git a/backend/internal/service/mistral_usage.go b/backend/internal/service/mistral_usage.go
 new file mode 100644
-index 0000000..14558e8
+index 0000000..616b43d
 --- /dev/null
 +++ b/backend/internal/service/mistral_usage.go
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,390 @@
 +package service
 +
 +import (
++	"bytes"
 +	"context"
-+	"crypto/sha256"
 +	"encoding/json"
 +	"errors"
 +	"fmt"
@@ -525,35 +1386,63 @@ index 0000000..14558e8
 +	"math"
 +	"net/http"
 +	"net/url"
++	"slices"
 +	"strings"
++	"sync"
 +	"time"
 +
 +	"github.com/Wei-Shaw/sub2api/internal/config"
 +	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 +)
 +
-+// MistralManagedExtraKeys lists the account extra keys that the Mistral
-+// billing probe owns.
-+var MistralManagedExtraKeys = func() []string {
-+	keys := []string{"mistral_usage_updated_at"}
-+	for _, wallet := range mistralWallets {
-+		for _, field := range []string{"used_percent", "initial_budget", "reset_at", "payg_enabled"} {
-+			keys = append(keys, mistralWalletKey(wallet, field))
-+		}
-+	}
-+	return keys
-+}()
++const mistralBudgetExhaustedReason = "mistral_budget_exhausted"
 +
-+// mistralValidatedBillingTargets returns the Beta Billing budget and
-+// subscription URLs. They are built only for the official HTTPS host, so the
-+// API key never goes to a custom base URL.
-+func mistralValidatedBillingTargets(cfg *config.Config, account *Account) (string, string, error) {
-+	if account == nil || account.Type != AccountTypeAPIKey || strings.TrimSpace(account.GetCredential("api_key")) == "" {
-+		return "", "", infraerrors.New(http.StatusBadRequest, "MISTRAL_QUOTA_APIKEY_REQUIRED", "Mistral quota requires an API key account")
++// MistralRateLimitScopeKeys lists every model_rate_limits scope that Mistral
++// owns, so that identity changes can clear them.
++var MistralRateLimitScopeKeys = []string{"mistral:shared", "mistral:vibe", "mistral:api", "mistral:overage"}
++
++// mistralRateLimitDiagnostic reports the active Mistral rate limit or budget block for scheduler diagnostics.
++func (a *Account) mistralRateLimitDiagnostic(now time.Time) (modelRateLimitDiagnostic, bool) {
++	mode, _, blockedUntil, scope, err := a.mistralLane(now)
++	if err != nil || mode != "" || !blockedUntil.After(now) {
++		return modelRateLimitDiagnostic{}, false
++	}
++	reason := mistralBudgetExhaustedReason
++	if scope != mistralBudgetScopeKey {
++		reason = normalizeModelRateLimitDiagnosticReason(a.modelRateLimitReason(scope))
++	}
++	return modelRateLimitDiagnostic{Scope: scope, Reason: reason, Remaining: blockedUntil.Sub(now)}, true
++}
++
++var mistralWalletFields = [4]string{"used_percent", "initial_budget", "reset_at", "payg_enabled"}
++
++func mistralParseOfficialAccount(account *Account) (string, bool, error) {
++	if account == nil || account.Platform != PlatformMistral || account.Type != AccountTypeAPIKey || strings.TrimSpace(account.GetCredential("api_key")) == "" {
++		return "", false, infraerrors.New(http.StatusBadRequest, "MISTRAL_QUOTA_APIKEY_REQUIRED", "Mistral quota requires an API key account")
++	}
++	mode, allowAPIFallback, err := mistralAccountSettings(account)
++	if err != nil {
++		return "", false, infraerrors.New(http.StatusBadRequest, "MISTRAL_QUOTA_INVALID_SETTINGS", err.Error())
 +	}
 +	base, err := url.Parse(strings.TrimSpace(account.GetOpenAIBaseURL()))
 +	if err != nil || !strings.EqualFold(base.Scheme, "https") || base.User != nil || !strings.EqualFold(base.Hostname(), "api.mistral.ai") || (base.Port() != "" && base.Port() != "443") {
-+		return "", "", infraerrors.New(http.StatusBadRequest, "MISTRAL_QUOTA_OFFICIAL_HOST_REQUIRED", "Mistral quota requires the official HTTPS Mistral API URL")
++		return "", false, infraerrors.New(http.StatusBadRequest, "MISTRAL_QUOTA_OFFICIAL_HOST_REQUIRED", "Mistral quota requires the official HTTPS Mistral API URL")
++	}
++	return mode, allowAPIFallback, nil
++}
++
++func mistralOfficialAccountEligible(account *Account) bool {
++	_, _, err := mistralParseOfficialAccount(account)
++	return err == nil
++}
++
++func mistralValidatedBillingTargets(cfg *config.Config, account *Account) (string, string, error) {
++	_, _, err := mistralParseOfficialAccount(account)
++	if err != nil {
++		return "", "", err
++	}
++	if cfg == nil {
++		return "", "", infraerrors.New(http.StatusInternalServerError, "CN_QUOTA_NOT_CONFIGURED", "Mistral quota requires a URL policy")
 +	}
 +	var targets [2]string
 +	for i, endpoint := range []string{"budget", "subscription"} {
@@ -564,38 +1453,17 @@ index 0000000..14558e8
 +	return targets[0], targets[1], nil
 +}
 +
-+// MistralQuotaConnectionKey binds an account's Mistral transport identity
-+// (platform, type, identity credentials, and proxy connection tuple).
-+func MistralQuotaConnectionKey(account *Account) string {
-+	if account == nil {
-+		return ""
-+	}
-+	keys := MistralQuotaIdentityKeys()
-+	creds := make([]any, len(keys))
-+	for i, key := range keys {
-+		creds[i] = account.Credentials[key]
-+	}
-+	var proxy any
-+	if p := account.Proxy; p != nil {
-+		proxy = []any{p.ID, p.Protocol, p.Host, p.Port, p.Username, p.Password, p.Status}
-+	}
-+	identity, _ := json.Marshal([]any{account.Platform, account.Type, creds, account.ProxyID, proxy})
-+	return fmt.Sprintf("%x", sha256.Sum256(identity))
-+}
-+
-+// MistralQuotaIdentityKeys lists the credential keys that define a Mistral
-+// account's connection identity.
-+func MistralQuotaIdentityKeys() []string {
-+	return []string{"api_key", "base_url", "api_base_urls", "api_protocol", "account_mode", credKeyHeaderOverrideEnabled, credKeyHeaderOverrides}
-+}
-+
 +// MistralQuotaSnapshot holds one Mistral quota probe result for atomic
 +// persistence.
 +type MistralQuotaSnapshot struct {
-+	ConnectionKey    string
-+	ObservedAt       time.Time
-+	Updates          map[string]any
-+	RecoveredWallets []string
++	ConnectionKey          string
++	ObservedAt             time.Time
++	Updates                map[string]map[string]any
++	RecoveredWallets       []string
++	BudgetStatusCode       int
++	SubscriptionStatusCode int
++	BudgetParsed           bool
++	SubscriptionParsed     bool
 +}
 +
 +// ErrMistralQuotaSnapshotStale indicates that the account identity or the
@@ -603,7 +1471,7 @@ index 0000000..14558e8
 +var ErrMistralQuotaSnapshotStale = errors.New("mistral quota snapshot is stale")
 +
 +type mistralQuotaRepository interface {
-+	UpdateMistralQuotaSnapshot(ctx context.Context, account *Account, snapshot MistralQuotaSnapshot) error
++	UpdateMistralQuotaSnapshot(context.Context, *Account, MistralQuotaSnapshot) (map[string]any, error)
 +	ClearMistralQuotaState(ctx context.Context, id int64) error
 +}
 +
@@ -617,54 +1485,28 @@ index 0000000..14558e8
 +// MistralQuotaCredentialsEqual compares the identity credentials that bind a
 +// quota snapshot to an account.
 +func MistralQuotaCredentialsEqual(a, b map[string]any) bool {
-+	for _, key := range MistralQuotaIdentityKeys() {
-+		if !MistralJSONEqual(a[key], b[key]) {
-+			return false
-+		}
-+	}
-+	return true
++	return MistralJSONEqual(mistralIdentityCreds(a), mistralIdentityCreds(b))
 +}
 +
 +// StripMistralModelRateLimits removes Mistral scopes from model_rate_limits
 +// copy-on-write. Without wallets it removes every "mistral:*" scope.
 +func StripMistralModelRateLimits(extra map[string]any, wallets ...string) {
-+	limits, ok := extra[modelRateLimitsKey].(map[string]any)
-+	if !ok || len(limits) == 0 {
-+		return
-+	}
-+	remove := func(scope string) bool {
-+		if len(wallets) == 0 {
-+			return strings.HasPrefix(scope, "mistral:")
-+		}
-+		for _, wallet := range wallets {
-+			if scope == "mistral:"+wallet {
-+				return true
++	limits, _ := extra[modelRateLimitsKey].(map[string]any)
++	var cloned map[string]any
++	for scope := range limits {
++		if wallet, ok := strings.CutPrefix(scope, "mistral:"); ok && (len(wallets) == 0 || slices.Contains(wallets, wallet)) {
++			if cloned == nil {
++				cloned = maps.Clone(limits)
 +			}
++			delete(cloned, scope)
 +		}
-+		return false
 +	}
-+	cloned := maps.Clone(limits)
-+	maps.DeleteFunc(cloned, func(scope string, _ any) bool { return remove(scope) })
-+	switch {
-+	case len(cloned) == len(limits):
-+	case len(cloned) == 0:
-+		delete(extra, modelRateLimitsKey)
-+	default:
-+		extra[modelRateLimitsKey] = cloned
-+	}
-+}
-+
-+// StripMistralManagedExtra removes the probe-managed keys and, when
-+// stripHolds is true, the Mistral wallet holds.
-+func StripMistralManagedExtra(extra map[string]any, stripHolds bool) {
-+	if extra == nil {
-+		return
-+	}
-+	for _, key := range MistralManagedExtraKeys {
-+		delete(extra, key)
-+	}
-+	if stripHolds {
-+		StripMistralModelRateLimits(extra)
++	if cloned != nil {
++		if len(cloned) == 0 {
++			delete(extra, modelRateLimitsKey)
++		} else {
++			extra[modelRateLimitsKey] = cloned
++		}
 +	}
 +}
 +
@@ -691,15 +1533,16 @@ index 0000000..14558e8
 +		return nil
 +	}
 +	merged := *account
-+	merged.Credentials, merged.Extra = maps.Clone(account.Credentials), maps.Clone(account.Extra)
-+	if merged.Credentials == nil {
-+		merged.Credentials = map[string]any{}
++	if len(credentials) > 0 {
++		merged.Credentials = make(map[string]any, len(account.Credentials)+len(credentials))
++		maps.Copy(merged.Credentials, account.Credentials)
++		maps.Copy(merged.Credentials, credentials)
 +	}
-+	if merged.Extra == nil {
-+		merged.Extra = map[string]any{}
++	if len(extra) > 0 {
++		merged.Extra = make(map[string]any, len(account.Extra)+len(extra))
++		maps.Copy(merged.Extra, account.Extra)
++		maps.Copy(merged.Extra, extra)
 +	}
-+	maps.Copy(merged.Credentials, credentials)
-+	maps.Copy(merged.Extra, extra)
 +	_, _, err := mistralAccountSettings(&merged)
 +	return err
 +}
@@ -722,53 +1565,62 @@ index 0000000..14558e8
 +func (s *CNProviderQuotaService) queryMistralQuota(probeCtx context.Context, account *Account, proxyURL, budgetURL, subURL, connectionKey string) (*CNProviderQuotaProbeResult, error) {
 +	callCtx, cancelCall := context.WithTimeout(probeCtx, cnQuotaUpstreamTimeout)
 +	defer cancelCall()
-+	type observation struct {
-+		status int
-+		body   []byte
-+	}
-+	fetch := func(targetURL string, out chan<- observation) {
-+		var obs observation
-+		defer func() { out <- obs }()
++	fetch := func(targetURL string, requestErr *error) (int, []byte) {
 +		req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(callCtx), http.MethodGet, targetURL, nil)
 +		if err != nil {
-+			return
++			*requestErr = err
++			return 0, nil
 +		}
 +		req.Header.Set("Authorization", "Bearer "+account.GetCredential("api_key"))
 +		req.Header.Set("Accept", "application/json")
 +		account.ApplyHeaderOverrides(callCtx, req.Header)
 +		resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 1))
++		*requestErr = err
 +		if resp == nil {
-+			return
++			return 0, nil
++		}
++		if resp.Body == nil {
++			return resp.StatusCode, nil
 +		}
 +		defer resp.Body.Close()
-+		obs.status = resp.StatusCode
-+		if err == nil && callCtx.Err() == nil && resp.StatusCode == http.StatusOK {
-+			stop := context.AfterFunc(callCtx, func() { _ = resp.Body.Close() })
-+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, cnQuotaMaxBodyBytes+1))
-+			stop()
-+			if readErr == nil && len(body) <= cnQuotaMaxBodyBytes {
-+				obs.body = body
-+			}
++		if err != nil || callCtx.Err() != nil || resp.StatusCode != http.StatusOK {
++			return resp.StatusCode, nil
 +		}
++		stop := context.AfterFunc(callCtx, func() { _ = resp.Body.Close() })
++		defer stop()
++		body, err := io.ReadAll(io.LimitReader(resp.Body, cnQuotaMaxBodyBytes+1))
++		if err != nil || len(body) > cnQuotaMaxBodyBytes {
++			*requestErr = err
++			return resp.StatusCode, nil
++		}
++		return resp.StatusCode, body
 +	}
-+	budgetCh, subCh := make(chan observation, 1), make(chan observation, 1)
-+	go fetch(budgetURL, budgetCh)
-+	go fetch(subURL, subCh)
-+	budgetObs, subObs := <-budgetCh, <-subCh
-+	if err := callCtx.Err(); err != nil {
-+		return nil, err
-+	}
++	var budgetStatus int
++	var budgetBody []byte
++	var budgetErr, subErr error
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		budgetStatus, budgetBody = fetch(budgetURL, &budgetErr)
++	}()
++	subStatus, subBody := fetch(subURL, &subErr)
++	wg.Wait()
 +	type budgetDetail struct {
 +		UsagePercentage *float64 `json:"usage_percentage"`
 +		InitialBudget   *float64 `json:"initial_budget"`
 +		ResetAt         *string  `json:"reset_at"`
 +		PAYGEnabled     *bool    `json:"payg_enabled"`
 +	}
++	parseObject := func(body []byte, dst any) bool {
++		body = bytes.TrimSpace(body)
++		return len(body) > 0 && body[0] == '{' && json.Unmarshal(body, dst) == nil
++	}
 +	var budget struct {
 +		Vibe *budgetDetail `json:"vibe_budget"`
 +		API  *budgetDetail `json:"api_budget"`
 +	}
-+	budgetParsed := budgetObs.status == http.StatusOK && len(budgetObs.body) > 0 && json.Unmarshal(budgetObs.body, &budget) == nil
++	budgetParsed := parseObject(budgetBody, &budget)
 +	if !budgetParsed {
 +		budget.Vibe, budget.API = nil, nil
 +	}
@@ -776,19 +1628,45 @@ index 0000000..14558e8
 +		API  *bool `json:"payg_enabled"`
 +		Vibe *bool `json:"vibe_payg_enabled"`
 +	}
-+	if subObs.status != http.StatusOK || json.Unmarshal(subObs.body, &subscription) != nil {
++	subParsed := parseObject(subBody, &subscription)
++	if !subParsed {
 +		subscription.API, subscription.Vibe = nil, nil
 +	}
 +	now := time.Now().UTC()
++	observation := &MistralQuotaSnapshot{
++		ConnectionKey:          connectionKey,
++		ObservedAt:             now,
++		BudgetStatusCode:       budgetStatus,
++		SubscriptionStatusCode: subStatus,
++		BudgetParsed:           budgetParsed,
++		SubscriptionParsed:     subParsed,
++	}
 +	result := &CNProviderQuotaProbeResult{
-+		Provider: PlatformMistral, Source: "billing", FetchedAt: now.Unix(), StatusCode: budgetObs.status,
-+		CredentialValid: budgetObs.status != http.StatusUnauthorized && subObs.status != http.StatusUnauthorized,
++		Provider: PlatformMistral, Source: "billing", FetchedAt: now.Unix(), StatusCode: budgetStatus,
++		CredentialValid: budgetStatus != http.StatusUnauthorized && budgetStatus != http.StatusForbidden &&
++			subStatus != http.StatusUnauthorized && subStatus != http.StatusForbidden,
++		mistralObservation: observation,
 +	}
 +	if !result.CredentialValid {
-+		result.StatusCode, result.Error = http.StatusUnauthorized, "Authentication failed (HTTP 401)"
++		if budgetStatus == http.StatusUnauthorized || subStatus == http.StatusUnauthorized {
++			result.StatusCode, result.Error = http.StatusUnauthorized, "Authentication failed (HTTP 401)"
++		} else {
++			result.StatusCode, result.Error = http.StatusForbidden, "Authentication failed (HTTP 403)"
++		}
++	}
++	if err := callCtx.Err(); err != nil {
++		return result, err
++	}
++	if budgetErr != nil || subErr != nil || budgetStatus == 0 || subStatus == 0 {
++		if errors.Is(budgetErr, context.DeadlineExceeded) || errors.Is(subErr, context.DeadlineExceeded) {
++			return result, context.DeadlineExceeded
++		}
++		return result, errors.New("Mistral billing request failed")
++	}
++	if !result.CredentialValid {
 +		return result, nil
 +	}
-+	updates := make(map[string]any, len(MistralManagedExtraKeys))
++	updates := make(map[string]map[string]any, len(mistralWallets))
 +	var recovered []string
 +	parsedWallets := 0
 +	for _, wallet := range mistralWallets {
@@ -796,45 +1674,42 @@ index 0000000..14558e8
 +		if wallet == "api" {
 +			detail, subPayG = budget.API, subscription.API
 +		}
-+		paygKey := mistralWalletKey(wallet, "payg_enabled")
-+		if subPayG != nil {
-+			updates[paygKey] = *subPayG
-+		}
++		fields := make(map[string]any, len(mistralWalletFields))
++		payg := subPayG
 +		valid := detail != nil && detail.UsagePercentage != nil && detail.InitialBudget != nil
 +		used, initial, reset := 0.0, 0.0, ""
++		var resetVal any
 +		if valid {
 +			used, initial = *detail.UsagePercentage, *detail.InitialBudget
-+			valid = !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 && !math.IsNaN(initial) && !math.IsInf(initial, 0) && initial >= 0
++			valid = used >= 0 && !math.IsInf(used, 1) && initial >= 0 && !math.IsInf(initial, 1)
 +		}
 +		if valid && detail.ResetAt != nil && *detail.ResetAt != "" {
 +			timestamp, err := time.Parse(time.RFC3339Nano, *detail.ResetAt)
-+			valid, reset = err == nil, timestamp.UTC().Format(time.RFC3339Nano)
++			valid = err == nil
++			reset = timestamp.UTC().Format(time.RFC3339Nano)
++			resetVal = reset
++		}
++		switch {
++		case valid:
++			fields["used_percent"], fields["initial_budget"], fields["reset_at"] = used, initial, resetVal
++			if payg == nil {
++				payg = detail.PAYGEnabled
++			}
++		case detail == nil && budgetParsed:
++			for _, field := range mistralWalletFields {
++				fields[field] = nil
++			}
++		}
++		if payg != nil {
++			fields["payg_enabled"] = *payg
++		}
++		if len(fields) > 0 {
++			updates[wallet] = fields
 +		}
 +		if !valid {
-+			if detail == nil && budgetParsed {
-+				// The wallet disappeared from a valid budget reply: clear it.
-+				for _, field := range []string{"used_percent", "initial_budget", "reset_at", "payg_enabled"} {
-+					if field != "payg_enabled" || subPayG == nil {
-+						updates[mistralWalletKey(wallet, field)] = nil
-+					}
-+				}
-+			}
 +			continue
 +		}
 +		parsedWallets++
-+		payg := subPayG
-+		if payg == nil {
-+			payg = detail.PAYGEnabled
-+		}
-+		updates[mistralWalletKey(wallet, "used_percent")] = used
-+		updates[mistralWalletKey(wallet, "initial_budget")] = initial
-+		updates[mistralWalletKey(wallet, "reset_at")] = nil
-+		if reset != "" {
-+			updates[mistralWalletKey(wallet, "reset_at")] = reset
-+		}
-+		if payg != nil {
-+			updates[paygKey] = *payg
-+		}
 +		if initial > 0 {
 +			result.Tiers = append(result.Tiers, CNQuotaTier{Window: wallet, UsedPercent: used, ResetAt: reset})
 +		}
@@ -842,7 +1717,14 @@ index 0000000..14558e8
 +			recovered = append(recovered, wallet)
 +		}
 +	}
++	observation.Updates = updates
++	observation.RecoveredWallets = recovered
 +	if parsedWallets == 0 {
++		if budgetStatus != http.StatusOK {
++			result.StatusCode = budgetStatus
++		} else if subStatus != http.StatusOK {
++			result.StatusCode = subStatus
++		}
 +		result.Error = "Mistral billing data is unavailable"
 +		return result, nil
 +	}
@@ -851,25 +1733,18 @@ index 0000000..14558e8
 +	if !ok {
 +		return result, nil
 +	}
-+	updates["mistral_usage_updated_at"] = now.Format(time.RFC3339Nano)
-+	err := repository.UpdateMistralQuotaSnapshot(probeCtx, account, MistralQuotaSnapshot{ConnectionKey: connectionKey, ObservedAt: now, Updates: updates, RecoveredWallets: recovered})
++	saved, err := repository.UpdateMistralQuotaSnapshot(probeCtx, account, *observation)
 +	switch {
 +	case errors.Is(err, ErrMistralQuotaSnapshotStale), errors.Is(err, ErrAccountNotFound):
 +		return result, nil
 +	case err != nil:
-+		return nil, fmt.Errorf("save Mistral quota: %w", err)
++		return result, fmt.Errorf("save Mistral quota: %w", err)
 +	}
 +	account.Extra = maps.Clone(account.Extra)
 +	if account.Extra == nil {
-+		account.Extra = make(map[string]any, len(updates))
++		account.Extra = make(map[string]any)
 +	}
-+	for key, value := range updates {
-+		if value == nil {
-+			delete(account.Extra, key)
-+		} else {
-+			account.Extra[key] = value
-+		}
-+	}
++	account.Extra[MistralUsageSnapshotKey] = saved
 +	if len(recovered) > 0 {
 +		StripMistralModelRateLimits(account.Extra, recovered...)
 +	}
@@ -889,12 +1764,12 @@ index 0000000..14558e8
 +	return nil
 +}
 diff --git a/backend/internal/service/model_rate_limit.go b/backend/internal/service/model_rate_limit.go
-index 2cb60dc..6895671 100644
+index 2cb60dc..0e7cbb7 100644
 --- a/backend/internal/service/model_rate_limit.go
 +++ b/backend/internal/service/model_rate_limit.go
 @@ -41,6 +41,11 @@ func (a *Account) getRateLimitRemainingForKey(key string) time.Duration {
  }
- 
+
  func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedModel string) bool {
 +	if a != nil && a.Platform == PlatformMistral {
 +		if mode, _, _, _, err := a.mistralLane(time.Now()); err != nil || mode == "" {
@@ -904,19 +1779,20 @@ index 2cb60dc..6895671 100644
  	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
  		if a.isRateLimitActiveForKey(key) {
  			return true
-@@ -57,6 +62,11 @@ func (a *Account) GetModelRateLimitRemainingTime(requestedModel string) time.Dur
- 
+@@ -57,6 +62,12 @@ func (a *Account) GetModelRateLimitRemainingTime(requestedModel string) time.Dur
+
  func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context, requestedModel string) time.Duration {
  	remaining := time.Duration(0)
 +	if a != nil && a.Platform == PlatformMistral {
-+		if mode, _, blockedUntil, _, err := a.mistralLane(time.Now()); err == nil && mode == "" && blockedUntil.After(time.Now()) {
-+			remaining = time.Until(blockedUntil)
++		now := time.Now()
++		if mode, _, blockedUntil, _, err := a.mistralLane(now); err == nil && mode == "" && blockedUntil.After(now) {
++			remaining = blockedUntil.Sub(now)
 +		}
 +	}
  	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
  		if keyRemaining := a.getRateLimitRemainingForKey(key); keyRemaining > remaining {
  			remaining = keyRemaining
-@@ -93,6 +103,11 @@ func (a *Account) activeModelRateLimitDiagnostic(ctx context.Context, requestedM
+@@ -93,6 +104,11 @@ func (a *Account) activeModelRateLimitDiagnostic(ctx context.Context, requestedM
  	}
  	best := modelRateLimitDiagnostic{}
  	found := false
@@ -928,69 +1804,105 @@ index 2cb60dc..6895671 100644
  	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
  		remaining := a.getRateLimitRemainingForKey(key)
  		if remaining <= 0 {
-@@ -130,6 +145,8 @@ var modelRateLimitDiagnosticReasonPrefixes = []string{
+@@ -130,6 +146,8 @@ var modelRateLimitDiagnosticReasonPrefixes = []string{
  	clineCreditsReason,
  	commandCodeSpendLimitReason,
  	bedrockThrottlingReason,
 +	mistralUpstreamLimitReason,
 +	mistralBudgetExhaustedReason,
  }
- 
+
  // normalizeModelRateLimitDiagnosticReason 把持久化 reason 收敛到受控集合：
 diff --git a/backend/internal/service/ratelimit_service.go b/backend/internal/service/ratelimit_service.go
-index c7fa4bb..60c7b7e 100644
+index c7fa4bb..c392ac3 100644
 --- a/backend/internal/service/ratelimit_service.go
 +++ b/backend/internal/service/ratelimit_service.go
-@@ -424,6 +424,11 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
+@@ -424,6 +424,17 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
  			return false
  		}
  	}
 +	if account.Platform == PlatformMistral && (statusCode == http.StatusPaymentRequired || statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests) {
-+		if s.handleMistralUpstreamError(ctx, account, parseMistralError(statusCode, headers, responseBody, account)) {
++		var classified *mistralUpstreamError
++		if slot, _ := ctx.Value((**mistralUpstreamError)(nil)).(**mistralUpstreamError); slot != nil && *slot != nil && (*slot).httpStatus == statusCode {
++			classified, *slot = *slot, nil
++		} else {
++			classified = parseMistralError(statusCode, responseBody, account)
++		}
++		if s.handleMistralUpstreamError(ctx, account, classified, headers) {
 +			return false
 +		}
 +	}
  	if account.IsBedrock() {
  		if handled, disable := s.handleBedrockUpstreamError(ctx, account, statusCode, upstreamMsg, firstRequestedModel(requestedModel)); handled {
  			return disable
-diff --git a/backend/internal/server/routes/admin.go b/backend/internal/server/routes/admin.go
-index 058d52f..dc6b18d 100644
---- a/backend/internal/server/routes/admin.go
-+++ b/backend/internal/server/routes/admin.go
-@@ -66,6 +66,10 @@ func RegisterAdminRoutes(
- 		// 国产供应商（kimi/zhipu/deepseek）额度与余额
- 		registerCNProviderRoutes(admin, h)
- 
-+		// Mistral Vibe ACP runtime status and install
-+		admin.GET("/mistral/acp/status", h.Admin.Account.GetMistralACPStatus)
-+		admin.POST("/mistral/acp/install", h.Admin.Account.InstallMistralACP)
-+
- 		// 代理管理
- 		registerProxyRoutes(admin, h, stepUpAuth)
- 
-diff --git a/backend/internal/handler/admin/mistral_acp_handler.go b/backend/internal/handler/admin/mistral_acp_handler.go
+diff --git a/backend/migrations/253_mistral_channel_monitor_provider.sql b/backend/migrations/253_mistral_channel_monitor_provider.sql
 new file mode 100644
-index 0000000..eef1853
+index 0000000..9e3abb3
 --- /dev/null
-+++ b/backend/internal/handler/admin/mistral_acp_handler.go
-@@ -0,0 +1,20 @@
-+package admin
++++ b/backend/migrations/253_mistral_channel_monitor_provider.sql
+@@ -0,0 +1,65 @@
++-- Add Mistral to the V1 channel monitor provider CHECK constraints by
++-- dynamically unioning each existing CHECK predicate with provider = 'mistral'.
++-- Fail clearly if either expected constraint is missing. Zero data changes.
 +
-+import (
-+	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
-+	"github.com/Wei-Shaw/sub2api/internal/service"
-+	"github.com/gin-gonic/gin"
-+)
++DO $$
++DECLARE
++    monitor_constraint_def TEXT;
++    template_constraint_def TEXT;
++    monitor_inner_expr TEXT;
++    template_inner_expr TEXT;
++BEGIN
++    SELECT pg_get_constraintdef(c.oid)
++      INTO monitor_constraint_def
++      FROM pg_constraint c
++      JOIN pg_class t ON t.oid = c.conrelid
++      JOIN pg_namespace n ON n.oid = t.relnamespace
++     WHERE n.nspname = current_schema()
++       AND t.relname = 'channel_monitors'
++       AND c.conname = 'channel_monitors_provider_check'
++       AND c.contype = 'c';
 +
-+// GetMistralACPStatus reports the managed vibe-acp runtime status.
-+// GET /admin/mistral/acp/status
-+func (h *AccountHandler) GetMistralACPStatus(c *gin.Context) {
-+	response.Success(c, service.GetMistralACPInstallStatus(c.Request.Context(), h.cfg))
-+}
++    IF monitor_constraint_def IS NULL THEN
++        RAISE EXCEPTION 'missing expected constraint channel_monitors_provider_check on channel_monitors';
++    END IF;
 +
-+// InstallMistralACP starts a background install of the vibe-acp runtime and
-+// reports the current status.
-+// POST /admin/mistral/acp/install
-+func (h *AccountHandler) InstallMistralACP(c *gin.Context) {
-+	response.Success(c, service.StartMistralACPInstall(h.cfg))
-+}
++    SELECT pg_get_constraintdef(c.oid)
++      INTO template_constraint_def
++      FROM pg_constraint c
++      JOIN pg_class t ON t.oid = c.conrelid
++      JOIN pg_namespace n ON n.oid = t.relnamespace
++     WHERE n.nspname = current_schema()
++       AND t.relname = 'channel_monitor_request_templates'
++       AND c.conname = 'channel_monitor_request_templates_provider_check'
++       AND c.contype = 'c';
++
++    IF template_constraint_def IS NULL THEN
++        RAISE EXCEPTION 'missing expected constraint channel_monitor_request_templates_provider_check on channel_monitor_request_templates';
++    END IF;
++
++    IF position('''mistral''' IN monitor_constraint_def) = 0 THEN
++        monitor_inner_expr := regexp_replace(monitor_constraint_def, '^\s*CHECK\s*\((.*)\)\s*$', '\1', 'is');
++        IF monitor_inner_expr = monitor_constraint_def OR btrim(monitor_inner_expr) = '' THEN
++            RAISE EXCEPTION 'unexpected definition for channel_monitors_provider_check: %', monitor_constraint_def;
++        END IF;
++        ALTER TABLE channel_monitors
++            DROP CONSTRAINT channel_monitors_provider_check;
++        EXECUTE format(
++            'ALTER TABLE channel_monitors ADD CONSTRAINT channel_monitors_provider_check CHECK ((%s) OR provider = ''mistral'')',
++            monitor_inner_expr
++        );
++    END IF;
++
++    IF position('''mistral''' IN template_constraint_def) = 0 THEN
++        template_inner_expr := regexp_replace(template_constraint_def, '^\s*CHECK\s*\((.*)\)\s*$', '\1', 'is');
++        IF template_inner_expr = template_constraint_def OR btrim(template_inner_expr) = '' THEN
++            RAISE EXCEPTION 'unexpected definition for channel_monitor_request_templates_provider_check: %', template_constraint_def;
++        END IF;
++        ALTER TABLE channel_monitor_request_templates
++            DROP CONSTRAINT channel_monitor_request_templates_provider_check;
++        EXECUTE format(
++            'ALTER TABLE channel_monitor_request_templates ADD CONSTRAINT channel_monitor_request_templates_provider_check CHECK ((%s) OR provider = ''mistral'')',
++            template_inner_expr
++        );
++    END IF;
++END $$;

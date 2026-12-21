@@ -8,7 +8,7 @@ on:
       upstream_tag:
         description: Upstream Sub2API version tag
         required: true
-        default: v0.2.29
+        default: v0.2.30
         type: string
       linux_amd64:
         description: Build Linux x86_64

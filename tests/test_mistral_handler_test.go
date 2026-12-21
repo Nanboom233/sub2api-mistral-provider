@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
@@ -79,6 +80,8 @@ func TestMistralGatewayModelsAndRetrieve(t *testing.T) {
 // through Gin to verify the response envelope and service integration.
 func TestMistralACPAdminEndpoints(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	pathDir := t.TempDir()
+	t.Setenv("PATH", pathDir)
 	routerFor := func(cfg *config.Config) *gin.Engine {
 		account := admin.ProvideAccountHandler(cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		router := gin.New()
@@ -96,19 +99,36 @@ func TestMistralACPAdminEndpoints(t *testing.T) {
 	empty := &config.Config{Plugins: config.PluginConfig{DataDir: t.TempDir()}}
 	rec := call(routerFor(empty), http.MethodGet, "/api/v1/admin/mistral/acp/status")
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.JSONEq(t, `{"code":0,"message":"success","data":{"status":"not_installed","version":"3.2.0","progress":0}}`, rec.Body.String())
+	require.JSONEq(t, `{"code":0,"message":"success","data":{"status":"not_installed","progress":0}}`, rec.Body.String())
 
+	require.NoDirExists(t, filepath.Join(empty.Plugins.DataDir, "vibe-acp"))
 	// A verified runtime reports ready from disk and needs no download.
 	readyDir := &config.Config{Plugins: config.PluginConfig{DataDir: t.TempDir()}}
 	writeVerifiedACPForTest(t, filepath.Join(readyDir.Plugins.DataDir, "vibe-acp"))
 	router := routerFor(readyDir)
 	rec = call(router, http.MethodGet, "/api/v1/admin/mistral/acp/status")
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.JSONEq(t, `{"code":0,"message":"success","data":{"status":"ready","version":"3.2.0","source":"managed","progress":100}}`, rec.Body.String())
+	require.JSONEq(t, `{"code":0,"message":"success","data":{"status":"ready","progress":100}}`, rec.Body.String())
 
 	rec = call(router, http.MethodPost, "/api/v1/admin/mistral/acp/install")
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.JSONEq(t, `{"code":0,"message":"success","data":{"status":"ready","version":"3.2.0","source":"managed","progress":100}}`, rec.Body.String())
+	require.JSONEq(t, `{"code":0,"message":"success","data":{"status":"ready","progress":100}}`, rec.Body.String())
+
+	t.Run("uncached PATH takes priority over the managed runtime", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("The PATH fixture uses a shell script.")
+		}
+		script := []byte("#!/bin/sh\necho 'vibe-acp 3.2.0'\n")
+		require.NoError(t, os.WriteFile(filepath.Join(pathDir, "vibe-acp"), script, 0700))
+		t.Cleanup(func() {
+			require.Eventually(t, func() bool {
+				return service.GetMistralACPInstallStatus(readyDir).Status == "ready"
+			}, 10*time.Second, 10*time.Millisecond)
+		})
+		post := call(router, http.MethodPost, "/api/v1/admin/mistral/acp/install")
+		require.Equal(t, http.StatusOK, post.Code)
+		require.JSONEq(t, `{"code":0,"message":"success","data":{"status":"verifying","progress":0}}`, post.Body.String())
+	})
 }
 
 // writeVerifiedACPForTest writes a binary and its marker. The status fast path
