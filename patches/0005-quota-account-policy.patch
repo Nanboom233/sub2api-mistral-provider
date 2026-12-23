@@ -1835,11 +1835,11 @@ index c7fa4bb..c392ac3 100644
  	if account.IsBedrock() {
  		if handled, disable := s.handleBedrockUpstreamError(ctx, account, statusCode, upstreamMsg, firstRequestedModel(requestedModel)); handled {
  			return disable
-diff --git a/backend/migrations/253_mistral_channel_monitor_provider.sql b/backend/migrations/253_mistral_channel_monitor_provider.sql
+diff --git a/backend/migrations/900_mistral_channel_monitor_provider.sql b/backend/migrations/900_mistral_channel_monitor_provider.sql
 new file mode 100644
 index 0000000..9e3abb3
 --- /dev/null
-+++ b/backend/migrations/253_mistral_channel_monitor_provider.sql
++++ b/backend/migrations/900_mistral_channel_monitor_provider.sql
 @@ -0,0 +1,65 @@
 +-- Add Mistral to the V1 channel monitor provider CHECK constraints by
 +-- dynamically unioning each existing CHECK predicate with provider = 'mistral'.

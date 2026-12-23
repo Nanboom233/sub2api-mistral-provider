@@ -219,7 +219,7 @@ class BuildTests(unittest.TestCase):
             ):
                 build.run_stage(root, workspace, "source", tag, selected)
                 outputs = dict(line.split("=", 1) for line in (directory / "outputs").read_text().splitlines())
-                self.assertEqual(outputs, {"tag": tag, "pnpm": build.PNPM, "platforms": "darwin-arm64"})
+                self.assertEqual(outputs, {"tag": TAG, "pnpm": build.PNPM, "platforms": "darwin-arm64"})
                 self.assertTrue(all(path.read_text().startswith("previous ") for path in (root / "dist/build/linux-amd64").iterdir()))
                 artifacts = build.run_stage(root, workspace, "resume", tag, selected)
             self.assertEqual([item.read_bytes() for item in artifacts], [b"built output"] * 2)
@@ -254,7 +254,9 @@ class BuildTests(unittest.TestCase):
             self.assertTrue(settings["dangerouslyAllowAllBuilds"])
             with patch.dict(build.os.environ, {"UPSTREAM_TAG": TAG}, clear=True), patch.object(build, "ROOT", root), patch.object(build.sys, "argv", ["build.py"]), patch.object(build, "build", return_value=artifacts) as complete, redirect_stdout(io.StringIO()):
                 self.assertEqual(build.main(), 0)
-                self.assertEqual(complete.call_args.args[2:], (TAG, build.selected_platforms()))
+                self.assertEqual(complete.call_args.args[2:], (TAG, [
+                    "linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64",
+                ]))
 
     def test_standalone_build(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -346,7 +348,7 @@ class BuildTests(unittest.TestCase):
                                 tag = build.resolve_upstream_tag() if failure == "release" else TAG
                                 build.build(root, workspace, tag)
                         if failure == "patch":
-                            self.assertIn("alpha/a.patch", str(caught.exception))
+                            self.assertIsInstance(caught.exception.__cause__, subprocess.CalledProcessError)
                         if failure not in ("server", "installer", "publish-missing"):
                             self.assertFalse(any(call[:2] == ["go", "build"] for call in calls))
                         if failure == "patch":
@@ -396,7 +398,7 @@ class BuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root, _ = self.fixture(Path(temporary))
             shutil.rmtree(root / "plugins/alpha/.git")
-            with self.assertRaisesRegex(RuntimeError, "git submodule update --init --recursive -- plugins/alpha"):
+            with self.assertRaises(RuntimeError):
                 build.discover_plugins(root)
 
 

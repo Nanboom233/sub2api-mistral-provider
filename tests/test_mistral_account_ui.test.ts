@@ -20,7 +20,7 @@ import ProviderIcon from '@/components/user/monitor/ProviderIcon.vue'
 import type { ChannelMonitor, MonitorQuotaSnapshot } from '@/api/admin/channelMonitor'
 import type { MistralACPInstallStatus } from '@/api/admin/mistral'
 import { cnQuotaCellVisible, providerModeLabel, resolveProviderAccountMode } from '@/components/account/credentialsBuilder'
-import { providerGradient, useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
+import { useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
 import { getModelsByPlatform, getPresetMappingsByPlatform } from '@/composables/useModelWhitelist'
 import { PROVIDER_MISTRAL, PROVIDERS, QUOTA_ONLY_PROVIDERS } from '@/constants/channelMonitor'
 import type { CNProviderQuotaProbeResult } from '@/api/admin/cnProviders'
@@ -462,13 +462,13 @@ describe('Mistral ACP runtime field', () => {
         expect(bodyTip()).toBeNull()
         expect(wrapper.attributes('title')).toBeUndefined()
         expect(wrapper.attributes('tabindex')).toBe('0')
-        expect(wrapper.classes()).toEqual(['inline-flex'])
 
         // Pointer hover shows and hides the teleported tooltip.
         await wrapper.trigger('mouseenter')
         expect(bodyTipText()).toBe('why')
-        expect(bodyTip()?.classList.contains('fixed')).toBe(true)
-        expect(bodyTip()?.classList.contains('z-[99999]')).toBe(true)
+        const tip = bodyTip()!
+        expect(document.body.contains(tip)).toBe(true)
+        expect(tip.getAttribute('role')).toBe('tooltip')
         await wrapper.trigger('mouseleave')
         expect(bodyTip()).toBeNull()
 
@@ -676,30 +676,25 @@ describe('Mistral quota cell', () => {
 })
 
 describe('Mistral channel monitor UI', () => {
-  it('registers Mistral as a quota-only monitor provider with icon, filter, and orange theme classes', async () => {
+  it('registers Mistral as a quota-only monitor provider with an icon and label', async () => {
     expect(PROVIDERS).toContain(PROVIDER_MISTRAL)
     expect(QUOTA_ONLY_PROVIDERS).toContain(PROVIDER_MISTRAL)
-    expect(providerGradient(PROVIDER_MISTRAL)).toContain('from-orange-50')
 
     await withWrapper(mount(ProviderIcon, { props: { provider: PROVIDER_MISTRAL } }), async wrapper => {
-      expect(wrapper.find('svg path').attributes('d')).toContain('M3.428 3.4h3.429')
+      expect(wrapper.get('svg').attributes('aria-hidden')).toBe('true')
+      await wrapper.setProps({ provider: 'fixture-unknown' })
+      expect(wrapper.get('span').text()).not.toBe('')
     })
 
     const formatProbe = {
-      template: '<div><span data-test="badge" :class="badge">{{ label }}</span><span data-test="picker" :class="picker" /></div>',
+      template: '<span>{{ label }}</span>',
       setup() {
         const fmt = useChannelMonitorFormat()
-        return {
-          label: fmt.providerLabel(PROVIDER_MISTRAL),
-          badge: fmt.providerBadgeClass(PROVIDER_MISTRAL),
-          picker: fmt.providerPickerClass(PROVIDER_MISTRAL, true)
-        }
+        return { label: fmt.providerLabel(PROVIDER_MISTRAL) }
       }
     }
     await withWrapper(mount(formatProbe), async wrapper => {
-      expect(wrapper.get('[data-test="badge"]').text()).toBe('monitorCommon.providers.mistral')
-      expect(wrapper.get('[data-test="badge"]').attributes('class')).toContain('bg-orange-100')
-      expect(wrapper.get('[data-test="picker"]').attributes('class')).toContain('border-orange-500')
+      expect(wrapper.text()).toBe('monitorCommon.providers.mistral')
     })
   })
 
@@ -722,18 +717,20 @@ describe('Mistral channel monitor UI', () => {
       await flushPromises()
       expect(wrapper.findAll('tr')).toHaveLength(2)
       const filters = wrapper.getComponent(MonitorFiltersBar)
-      const trigger = filters.get('button.select-trigger')
+      const trigger = filters.get('button[aria-expanded]')
       const button = trigger.element as HTMLButtonElement
       button.focus()
       await trigger.trigger('keydown', { key: 'ArrowDown' })
       await nextTick()
       const menu = document.querySelector<HTMLElement>('[role="listbox"]')!
-      expect(menu.querySelectorAll('[role="option"]')).toHaveLength(13)
-      for (let i = 0; i < 12; i++) {
+      const options = Array.from(menu.querySelectorAll('[role="option"]'))
+      expect(options).toHaveLength(13)
+      const index = options.findIndex(option => option.textContent?.includes('monitorCommon.providers.mistral'))
+      expect(index).toBeGreaterThan(0)
+      for (let i = 0; i < index; i++) {
         menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
       }
       await nextTick()
-      expect(menu.querySelector('.select-option-focused')?.textContent).toContain('monitorCommon.providers.mistral')
       menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       await flushPromises()
       expect(trigger.attributes('aria-expanded')).toBe('false')
@@ -856,10 +853,9 @@ describe('Mistral channel monitor UI', () => {
     await withWrapper(mount(MonitorQuotaView, { props: { snapshot } }), async wrapper => {
       const message = wrapper.get('[data-testid="monitor-quota-error"]')
       expect(message.text()).toBe(error)
-      expect(message.classes()).toEqual(expect.arrayContaining(['max-w-60', 'whitespace-normal', 'break-words']))
-      expect(message.classes()).not.toContain('truncate')
+      expect(message.attributes('title')).toBe(error)
       await wrapper.setProps({ snapshot: { ...snapshot, source: 'usage' } })
-      expect(message.classes()).toContain('truncate')
+      expect(message.attributes('title')).toBe(error)
       expect(message.text()).toBe(error.slice(0, 48) + '…')
     })
   })

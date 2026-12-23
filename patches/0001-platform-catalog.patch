@@ -70,7 +70,7 @@ index 3696db6..aaff7c4 100644
  )
  
 diff --git a/backend/internal/handler/admin/account_handler.go b/backend/internal/handler/admin/account_handler.go
-index 0700da6..f934a99 100644
+index a64bcf2..c4d7fb0 100644
 --- a/backend/internal/handler/admin/account_handler.go
 +++ b/backend/internal/handler/admin/account_handler.go
 @@ -2982,6 +2982,15 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
@@ -86,25 +86,25 @@ index 0700da6..f934a99 100644
 +		response.Success(c, models)
 +		return
 +	}
- 	// TypeSafe accounts serve only the native System One model.
- 	if account.IsTypeSafe() {
- 		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
+ 	// TypeSafe accounts serve the native System One protocol. An explicit
+ 	// model_mapping exposes its public keys; an empty mapping exposes the
+ 	// configured extra.allowed_models list (public == outbound there), and
 diff --git a/backend/internal/handler/gateway_handler.go b/backend/internal/handler/gateway_handler.go
-index 566bcec..eceb592 100644
+index 972cf0d..60cd196 100644
 --- a/backend/internal/handler/gateway_handler.go
 +++ b/backend/internal/handler/gateway_handler.go
-@@ -1477,6 +1477,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
- 		writeModelsList(c, platform, service.DefaultOllamaCloudModelIDs())
+@@ -1515,6 +1515,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
+ 		writeModelsList(c, platform, filter.FilterIDs(service.DefaultOllamaCloudModelIDs()))
  		return
  	}
 +	if platform == service.PlatformMistral {
-+		writeModelsList(c, platform, defaultModelIDsForPlatform(platform))
++		writeModelsList(c, platform, filter.FilterIDs(defaultModelIDsForPlatform(platform)))
 +		return
 +	}
  
- 	writeModelsListResponse(c, claude.DefaultModels)
+ 	writeModelsListResponse(c, filterDefaultModels(claude.DefaultModels, filter, func(m claude.Model) string { return m.ID }))
  }
-@@ -1572,7 +1576,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
+@@ -1629,7 +1633,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
  		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
  			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
  			// default 分支是 Claude 列表），composite 下只暴露账号映射键。
@@ -113,7 +113,7 @@ index 566bcec..eceb592 100644
  				platformModels = defaultModelIDsForPlatform(platform)
  			}
  		}
-@@ -1768,6 +1772,8 @@ func defaultModelIDsForPlatform(platform string) []string {
+@@ -1825,6 +1829,8 @@ func defaultModelIDsForPlatform(platform string) []string {
  		return []string{"jev-latest"}
  	case service.PlatformOllamaCloud:
  		return service.DefaultOllamaCloudModelIDs()
@@ -170,11 +170,11 @@ index fc171cd..ddf5f1d 100644
  	case APIProtocolResponses:
  		if a.SupportsNativeCNResponses() {
 diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
-index 3ccf2b6..1cce1d6 100644
+index 94a5250..2ae67d6 100644
 --- a/backend/internal/service/billing_service.go
 +++ b/backend/internal/service/billing_service.go
-@@ -1235,6 +1235,12 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
- 	if modelLower == "jev-latest" {
+@@ -1268,6 +1268,12 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 	if modelLower == "jev-latest" || strings.HasPrefix(modelLower, "jev-") {
  		return s.fallbackPrices["jev-latest"]
  	}
 +	// Check Mistral pricing before the Ollama Cloud "mistral-large-3" match below.
@@ -186,7 +186,7 @@ index 3ccf2b6..1cce1d6 100644
  
  	// 按模型系列匹配
  	if claude.IsFable52(modelLower) {
-@@ -1634,6 +1640,9 @@ func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
+@@ -1685,6 +1691,9 @@ func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
  		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && !pricing.TokenPricingAbsent {
  			return true
  		}
@@ -196,7 +196,7 @@ index 3ccf2b6..1cce1d6 100644
  	}
  	pricing, ok := s.fallbackPrices[model]
  	return ok && pricing != nil
-@@ -1654,6 +1663,9 @@ func (s *BillingService) HasIdentifiedPositiveTokenPricing(model string) bool {
+@@ -1705,6 +1714,9 @@ func (s *BillingService) HasIdentifiedPositiveTokenPricing(model string) bool {
  		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && !pricing.TokenPricingAbsent {
  			return pricing.InputCostPerToken > 0 || pricing.OutputCostPerToken > 0
  		}

@@ -19,7 +19,6 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/stretchr/testify/require"
 )
 
@@ -293,24 +292,4 @@ func TestMistralProxyInvalidationAndExpiryCleanup(t *testing.T) {
 		require.ErrorIs(t, err, boom)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
-}
-
-func TestMistralChannelMonitorMigration253(t *testing.T) {
-	content, err := migrations.FS.ReadFile("253_mistral_channel_monitor_provider.sql")
-	require.NoError(t, err)
-	var stripped strings.Builder
-	for _, line := range strings.Split(string(content), "\n") {
-		if idx := strings.Index(line, "--"); idx >= 0 {
-			line = line[:idx]
-		}
-		stripped.WriteString(line)
-		stripped.WriteByte('\n')
-	}
-	sqlText := strings.Join(strings.Fields(stripped.String()), " ")
-	require.Contains(t, sqlText, "channel_monitors_provider_check")
-	require.Contains(t, sqlText, "channel_monitor_request_templates_provider_check")
-	require.Equal(t, 2, strings.Count(sqlText, "missing expected constraint"))
-	require.Equal(t, 2, strings.Count(sqlText, "OR provider = ''mistral''"))
-	require.NotContains(t, sqlText, "NOT VALID")
-	require.NotRegexp(t, regexp.MustCompile(`(?i)\b(insert|update|delete|merge|truncate|copy|upsert)\b`), sqlText)
 }

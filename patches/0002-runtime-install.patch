@@ -42,7 +42,7 @@ index 0000000..b1a9c2e
 +	acpInstallTimeout = 10 * time.Minute
 +)
 +
-+var acpReleaseURL = "https://github.com/mistralai/mistral-vibe/releases/download/"
++const acpReleaseURL = "https://github.com/mistralai/mistral-vibe/releases/download/"
 +
 +// acpCommand is the verified vibe-acp entry point, optionally behind a
 +// private glibc loader on musl hosts.

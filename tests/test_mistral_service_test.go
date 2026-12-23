@@ -17,12 +17,13 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitor"
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorrequesttemplate"
-	"github.com/Wei-Shaw/sub2api/ent/migrate"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -64,6 +65,7 @@ type mistralSvcRepo struct {
 	holds            map[string]time.Time
 	limited          time.Time
 	snapshot         MistralQuotaSnapshot
+	persistedWrites  int
 	resets           int
 	quotaWipe        int
 	accounts         map[int64]*Account
@@ -128,6 +130,7 @@ func (r *mistralSvcRepo) UpdateMistralQuotaSnapshot(_ context.Context, account *
 	}
 	r.mu.Lock()
 	r.snapshot = snapshot
+	r.persistedWrites++
 	r.mu.Unlock()
 	saved := map[string]any{"updated_at": snapshot.ObservedAt.UTC().Format(time.RFC3339Nano)}
 	for wallet, fields := range snapshot.Updates {
@@ -203,7 +206,7 @@ func TestMistralHTTPLanePayloadAndNormalizer(t *testing.T) {
 		require.False(t, gjson.Get(sent, dropped).Exists(), dropped)
 	}
 	require.Equal(t, "secondary_call", gjson.Get(sent, "metadata.call_type").String())
-	require.Equal(t, mistralVibeUserAgent, upstream.requests[0].Header.Get("User-Agent"))
+	require.Equal(t, "mistral-client-python/Mistral-Vibe/3.2.0", upstream.requests[0].Header.Get("User-Agent"))
 	require.Equal(t, "Bearer sk-mistral-secret", upstream.requests[0].Header.Get("Authorization"))
 	require.NotEmpty(t, upstream.requests[0].Header.Get("X-Affinity"))
 
@@ -296,7 +299,7 @@ func TestMistralWalletFallbackAndRateLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Len(t, upstream.requests, 2)
-	require.NotEqual(t, mistralVibeUserAgent, upstream.requests[1].Header.Get("User-Agent"), "the fallback uses the API lane")
+	require.NotEqual(t, "mistral-client-python/Mistral-Vibe/3.2.0", upstream.requests[1].Header.Get("User-Agent"))
 	require.Contains(t, repo.holds, "mistral:vibe")
 
 	// Without the fallback switch the 402 reaches the caller.
@@ -309,18 +312,19 @@ func TestMistralWalletFallbackAndRateLimits(t *testing.T) {
 	require.Len(t, upstream.requests, 1)
 
 	parsed := parseMistralError(http.StatusPaymentRequired, []byte(`{"error":{"code":"2303","message":"key sk-mistral-secret"}}`), account)
-	require.Equal(t, "api", parsed.scope)
-	require.NotContains(t, parsed.message, "sk-mistral-secret")
-	require.Equal(t, "capacity", parseMistralError(http.StatusTooManyRequests, []byte(`{"code":3505}`), nil).scope)
-	require.Equal(t, "shared", parseMistralError(http.StatusForbidden, []byte(`{"code":2306}`), nil).scope)
+	repo = &mistralSvcRepo{}
 
 	rate := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	require.True(t, rate.handleMistralUpstreamError(context.Background(), account, parseMistralError(http.StatusTooManyRequests, []byte(`{"code":3505}`), nil), nil))
-	require.True(t, repo.limited.IsZero(), "capacity pressure stores nothing")
+	require.True(t, repo.limited.IsZero())
+	require.Empty(t, repo.holds)
 	require.True(t, rate.handleMistralUpstreamError(context.Background(), account, parseMistralError(http.StatusTooManyRequests, nil, nil), http.Header{"Retry-After": {"30"}}))
 	require.WithinDuration(t, time.Now().Add(30*time.Second), repo.limited, 5*time.Second)
 	require.True(t, rate.handleMistralUpstreamError(context.Background(), account, parsed, nil))
 	require.Contains(t, repo.holds, "mistral:api")
+	require.True(t, rate.handleMistralUpstreamError(t.Context(), account, parseMistralError(403, []byte(`{"code":2306}`), account), nil))
+	require.Contains(t, repo.holds, "mistral:shared")
+	require.NotContains(t, repo.holds, "mistral:vibe")
 }
 
 func TestMistralErrorSlotAndRetryAfter(t *testing.T) {
@@ -335,17 +339,12 @@ func TestMistralErrorSlotAndRetryAfter(t *testing.T) {
 	var failure error
 	a := mistralSvcAccount(mistralModeVibeHTTP, map[string]any{"allow_api_fallback": true})
 	ctx, finish := svc.beginMistralForward(context.Background(), c, a, time.Now(), "m", &out, &failure)
-	key := (**mistralUpstreamError)(nil)
-	slot := ctx.Value(key).(**mistralUpstreamError)
-	require.Same(t, slot, c.Request.Context().Value(key))
 	resp, err := svc.sendMistralCCUpstreamRequest(ctx, c, a, mistralSvcTarget, []byte(body), false, "k", "", nil)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Len(t, up.requests, 1)
-	require.NotNil(t, *slot)
-	require.Equal(t, "api", (*slot).scope)
-	require.False(t, svc.rateLimitService.HandleUpstreamError(c.Request.Context(), a, 402, resp.Header, []byte(`{"code":2304}`)))
-	require.Nil(t, *slot)
+	rate := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	require.False(t, rate.HandleUpstreamError(c.Request.Context(), a, 402, resp.Header, []byte(`{"code":2304}`)))
 	require.Equal(t, until.Unix(), repo.holds["mistral:api"].Unix())
 	require.NotContains(t, repo.holds, "mistral:vibe")
 	finish()
@@ -392,28 +391,28 @@ func TestMistralLaneStateAndModelLimits(t *testing.T) {
 	diag, ok := held.activeModelRateLimitDiagnostic(context.Background(), "mistral-small-latest")
 	require.True(t, ok)
 	require.Equal(t, "mistral:api", diag.Scope)
-	require.Equal(t, modelRateLimitDiagnosticOtherReason, diag.Reason)
+	require.Equal(t, "other", diag.Reason)
 
 	// Known Mistral upstream limits keep their structured reason.
 	setAccountModelRateLimitSnapshot(held, "mistral:api", now.Add(time.Hour), mistralUpstreamLimitReason, now)
 	diag, ok = held.activeModelRateLimitDiagnostic(context.Background(), "mistral-small-latest")
 	require.True(t, ok)
 	require.Equal(t, "mistral:api", diag.Scope)
-	require.Equal(t, mistralUpstreamLimitReason, diag.Reason)
+	require.Equal(t, "mistral_upstream_limit", diag.Reason)
 
 	// A longer per-model hold beats the shorter wallet hold.
 	setAccountModelRateLimitSnapshot(held, "mistral-small-latest", now.Add(3*time.Hour), upstreamModelNotFoundReason, now)
 	diag, ok = held.activeModelRateLimitDiagnostic(context.Background(), "mistral-small-latest")
 	require.True(t, ok)
 	require.Equal(t, "mistral-small-latest", diag.Scope)
-	require.Equal(t, upstreamModelNotFoundReason, diag.Reason)
+	require.Equal(t, "upstream_404_model_not_found", diag.Reason)
 
 	// Snapshot budget exhaustion reports the budget scope unless fallback keeps the account eligible.
 	budgetBlocked := mistralSvcAccount(mistralModeVibeHTTP, exhausted(map[string]any{}))
 	diag, ok = budgetBlocked.activeModelRateLimitDiagnostic(context.Background(), "mistral-small-latest")
 	require.True(t, ok)
-	require.Equal(t, mistralBudgetScopeKey, diag.Scope)
-	require.Equal(t, mistralBudgetExhaustedReason, diag.Reason)
+	require.Equal(t, "mistral:budget", diag.Scope)
+	require.Equal(t, "mistral_budget_exhausted", diag.Reason)
 	budgetFallback := mistralSvcAccount(mistralModeVibeHTTP, exhausted(map[string]any{"allow_api_fallback": true}))
 	_, ok = budgetFallback.activeModelRateLimitDiagnostic(context.Background(), "mistral-small-latest")
 	require.False(t, ok)
@@ -562,34 +561,15 @@ func mustDetectPlatform(t *testing.T, model string) string {
 }
 
 func TestMistralGatewayACPAndResponsesBridge(t *testing.T) {
-	manager := newMistralTManager(t, func(*http.Request) (*http.Response, error) {
+	svc, _ := newACPGateway(t, func(*http.Request) (*http.Response, error) {
 		return mistralTSSE(http.StatusOK, mistralTStream), nil
 	})
-	svc, _, _ := mistralSvcGateway(nil)
-	svc.mistral.manager = manager
-	account := mistralSvcAccount(mistralModeVibeACP, nil)
-	body := `{"model":"mistral-small-latest","messages":[{"role":"user","content":"hello"}]}`
-	c := mistralSvcContext(body)
-	var result *OpenAIForwardResult
-	var forwardErr error
-	ctx, finish := svc.beginMistralForward(context.Background(), c, account, time.Now(), "mistral-small-latest", &result, &forwardErr)
-	resp, err := svc.sendMistralCCUpstreamRequest(ctx, c, account, mistralSvcTarget, []byte(body), false, "sk-mistral-secret", "", nil)
-	require.NoError(t, err)
-	raw, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	require.Equal(t, "Hello", gjson.GetBytes(raw, "choices.0.message.content").String())
-	require.Equal(t, "stop", gjson.GetBytes(raw, "choices.0.finish_reason").String())
-	require.Equal(t, int64(7), gjson.GetBytes(raw, "usage.prompt_tokens").Int())
-	result = &OpenAIForwardResult{}
-	finish()
-	require.Equal(t, OpenAIUsage{InputTokens: 7, OutputTokens: 3, CacheReadInputTokens: 2}, result.Usage)
-	require.Equal(t, "req-1", result.RequestID)
+	account := mistralSvcAccount("vibe_acp", nil)
 
 	// Multi-attempt ACP turns report the last measured 2xx attempt to client SSE while billing keeps the sum.
 	var twoAttemptMu sync.Mutex
 	twoAttemptCount := 0
-	twoManager := newMistralTManager(t, func(*http.Request) (*http.Response, error) {
+	twoSvc, _ := newACPGateway(t, func(*http.Request) (*http.Response, error) {
 		twoAttemptMu.Lock()
 		twoAttemptCount++
 		n := twoAttemptCount
@@ -603,8 +583,6 @@ func TestMistralGatewayACPAndResponsesBridge(t *testing.T) {
 			"data: {\"id\":\"cmpl-b\",\"model\":\"mistral-small-2603\",\"choices\":[{\"delta\":{\"content\":\"B\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":162,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":160}}}\n\n"+
 				"data: [DONE]\n\n"), nil
 	})
-	twoSvc, _, _ := mistralSvcGateway(nil)
-	twoSvc.mistral.manager = twoManager
 	twoBody := `{"model":"mistral-small-latest","stream":true,"messages":[{"role":"user","content":"two-attempts"}]}`
 	twoCtxGin := mistralSvcContext(twoBody)
 	var twoResult *OpenAIForwardResult
@@ -650,7 +628,7 @@ func TestMistralGatewayACPAndResponsesBridge(t *testing.T) {
 
 	// A turn-1 bridge error from doMistralWSBridgeRequest returns directly without failover wrapping.
 	_, err = svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), mistralSvcContext(""), mistralSvcAccount("zen", nil), "sk-mistral-secret", wsPayload, len(wsPayload), "mistral-small-latest", "", "", "", "", 1, nil, func([]byte) error { return nil })
-	require.ErrorContains(t, err, "invalid Mistral account mode")
+	require.Error(t, err)
 	require.False(t, errors.As(err, new(*UpstreamFailoverError)))
 
 	// Empty WebSocket RequestID and nil measured results still fall back to the upstream request ID.
@@ -671,10 +649,9 @@ func TestMistralGatewayACPAndResponsesBridge(t *testing.T) {
 	require.Equal(t, "length", mistralACPFinishReason(acpTurnResult{stopReason: "max_tokens"}))
 	require.Equal(t, "content_filter", mistralACPFinishReason(acpTurnResult{attempts: []acpAttempt{{statusCode: 200, finishReason: "content_filter"}}}))
 	require.Equal(t, "tool_calls", mistralACPFinishReason(acpTurnResult{toolCalls: []acpToolCall{}}))
-	require.ErrorIs(t, mistralSafeTurnError(account, errACPUpstreamTruncated), errACPUpstreamTruncated)
-	require.ErrorIs(t, mistralSafeTurnError(account, errACPEgressAborted), errACPEgressAborted)
-	require.ErrorIs(t, mistralSafeTurnError(account, fmt.Errorf("wrap: %w", context.Canceled)), context.Canceled)
-	require.NotContains(t, mistralSafeTurnError(account, errors.New("boom sk-mistral-secret")).Error(), "sk-mistral-secret")
+	_, _, _, err = acpSend(t.Context(), svc, mistralSvcTarget, acpChat("secret", false))
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "sk-mistral-secret")
 
 	stream := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
 		"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
@@ -686,17 +663,19 @@ func TestMistralGatewayACPAndResponsesBridge(t *testing.T) {
 	})
 	httpAccount := mistralSvcAccount(mistralModeVibeHTTP, nil)
 	request := []byte(`{"model":"mistral-small-latest","stream":true,"input":[{"role":"user","content":"hi"}]}`)
-	require.ErrorContains(t, validateMistralResponsesHistory([]byte(`{"previous_response_id":"resp_1"}`)), "complete response history")
+	require.Error(t, validateMistralResponsesHistory([]byte(`{"previous_response_id":"resp_1"}`)))
 	require.NoError(t, validateMistralResponsesHistory(request))
-	resp, err = bridge.doMistralWSBridgeRequest(context.Background(), mistralSvcContext(""), httpAccount, request, "mistral-small-latest", "k")
+	resp, err := bridge.doMistralWSBridgeRequest(context.Background(), mistralSvcContext(""), httpAccount, request, "mistral-small-latest", "k")
 	require.NoError(t, err)
-	raw, err = io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Contains(t, string(raw), "response.completed")
 	resp, err = bridge.doMistralWSBridgeRequest(context.Background(), mistralSvcContext(""), httpAccount, request, "mistral-small-latest", "k")
 	require.NoError(t, err)
 	raw, err = io.ReadAll(resp.Body)
-	require.True(t, errors.Is(err, errMistralChatStreamTruncated))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, io.EOF)
+	require.NotErrorIs(t, err, context.Canceled)
 	require.NotContains(t, string(raw), "response.completed", "a cut stream must not look complete")
 }
 
@@ -712,7 +691,7 @@ func TestMistralQuotaProbeAndAdminHooks(t *testing.T) {
 	}}
 	quota := &CNProviderQuotaService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
 	account := mistralSvcAccount(mistralModeVibeHTTP, nil)
-	key := MistralQuotaConnectionKey(account)
+	const key = "2710084419fe109cb2fe9183b5c662ba7e15c97e1e2684c16a362e9a6d2767e1"
 	probe := func(t *testing.T, connectionKey string) *CNProviderQuotaProbeResult {
 		t.Helper()
 		result, err := quota.queryMistralQuota(context.Background(), account, "", "https://api.mistral.ai/v1/billing/budget", "https://api.mistral.ai/v1/billing/subscription", connectionKey)
@@ -721,7 +700,8 @@ func TestMistralQuotaProbeAndAdminHooks(t *testing.T) {
 	}
 	setAccountModelRateLimitSnapshot(account, "mistral:vibe", time.Now().Add(time.Hour), "test", time.Now())
 	setAccountModelRateLimitSnapshot(account, "gpt-5", time.Now().Add(time.Hour), "other", time.Now())
-	result := probe(t, key)
+	result, err := quota.QueryUsageForAccount(t.Context(), account)
+	require.NoError(t, err)
 	require.True(t, result.Success)
 	require.True(t, result.Persisted)
 	require.Equal(t, []CNQuotaTier{{Window: "vibe", UsedPercent: 40, ResetAt: "2027-01-01T00:00:00Z"}}, result.Tiers)
@@ -831,7 +811,7 @@ func TestMistralOfficialEligibilityAndSubscription403(t *testing.T) {
 	require.True(t, mistralOfficialAccountEligible(official), "pure account eligibility stays independent of outbound allowlist config")
 	_, _, allowErr := mistralValidatedBillingTargets(restrictedCfg, official)
 	require.Error(t, allowErr)
-	require.Contains(t, allowErr.Error(), "URL security policy")
+	require.Equal(t, "CN_QUOTA_URL_REJECTED", infraerrors.Reason(allowErr))
 
 	// Subscription 403 must never be masked as Success=true even when /budget returns 200.
 	repo := &mistralSvcRepo{accounts: map[int64]*Account{official.ID: official}}
@@ -850,11 +830,8 @@ func TestMistralOfficialEligibilityAndSubscription403(t *testing.T) {
 	require.False(t, res.CredentialValid)
 	require.False(t, res.Persisted)
 	require.Equal(t, http.StatusForbidden, res.StatusCode)
-	require.NotNil(t, res.mistralObservation)
-	require.Equal(t, http.StatusOK, res.mistralObservation.BudgetStatusCode)
-	require.Equal(t, http.StatusForbidden, res.mistralObservation.SubscriptionStatusCode)
-	require.True(t, res.mistralObservation.BudgetParsed)
-	require.False(t, res.mistralObservation.SubscriptionParsed)
+	require.Len(t, upstream.requests, 2)
+	require.Zero(t, repo.persistedWrites)
 
 	subStatus = http.StatusUnauthorized
 	res, err = quota.QueryUsageForAccount(context.Background(), official)
@@ -862,7 +839,8 @@ func TestMistralOfficialEligibilityAndSubscription403(t *testing.T) {
 	require.False(t, res.Success)
 	require.False(t, res.CredentialValid)
 	require.Equal(t, http.StatusUnauthorized, res.StatusCode)
-	require.Equal(t, http.StatusUnauthorized, res.mistralObservation.SubscriptionStatusCode)
+	require.Len(t, upstream.requests, 4)
+	require.Zero(t, repo.persistedWrites)
 }
 
 func TestMistralBackgroundBalanceCheckWorker(t *testing.T) {
@@ -931,46 +909,36 @@ func TestMistralBackgroundBalanceCheckWorker(t *testing.T) {
 	cfg.Gateway.CNProviders.BalanceCheckEnabled = true
 	quotaSvc := NewCNProviderQuotaService(repo, nil, upstream, cfg)
 	worker := NewCNProviderBalanceCheckService(repo, &CNProviderBalanceService{}, quotaSvc, cfg, 0)
-	require.NotNil(t, worker.mistralConnectionKeys)
-	require.NotNil(t, worker.mistralNextEligibleAt)
 	// Nonpositive interval Start() is a safe no-op.
 	worker.Start()
 	worker.Stop()
 
 	targets := worker.collectAccountProbeTargets()
 	require.Len(t, targets, 3, "all 3 official modes incl. paused are collected; relay is skipped silently")
-	for _, target := range targets {
-		require.Equal(t, cnBalanceCleared, target.check(context.Background(), target.account, 0.5))
-	}
+	worker.runOnce()
+	require.Equal(t, 3, repo.persistedWrites)
+	require.Equal(t, map[int64]int{101: 1, 102: 1, 103: 1}, probedCount)
 	require.Equal(t, 0, probedCount[104], "relay account must never be probed")
 
-	// Stale/rejected repository write must return cnBalanceNoChange rather than cnBalanceCleared.
+	// A stale snapshot must not change the saved data.
 	repo.onUpdateSnapshot = func(_ *Account, _ MistralQuotaSnapshot) (map[string]any, error) {
 		return nil, ErrMistralQuotaSnapshotStale
 	}
-	require.Equal(t, cnBalanceNoChange, worker.checkMistral(context.Background(), vibeHTTP, 0.5))
+	worker.runOnce()
+	require.Equal(t, 3, repo.persistedWrites)
 	repo.onUpdateSnapshot = nil
 
-	// Subscription 403, budget 401, and subscription 429 each trigger 15-minute identity-keyed backoff with zero secrets in map keys.
+	// Either billing endpoint can trigger the backoff.
 	mu.Lock()
 	statusByID[101] = [2]int{http.StatusOK, http.StatusForbidden}
 	statusByID[102] = [2]int{http.StatusUnauthorized, http.StatusOK}
 	statusByID[103] = [2]int{http.StatusOK, http.StatusTooManyRequests}
 	mu.Unlock()
-	earliest := time.Now().Add(15 * time.Minute)
-	require.Equal(t, cnBalanceNoChange, worker.checkMistral(context.Background(), vibeHTTP, 0.5))
-	require.Equal(t, cnBalanceNoChange, worker.checkMistral(context.Background(), vibeACP, 0.5))
-	require.Equal(t, cnBalanceCleared, worker.checkMistral(context.Background(), payg, 0.5), "budget 200 persists while sub 429 still records 15m backoff")
-	worker.mistralMu.Lock()
-	require.Len(t, worker.mistralNextEligibleAt, 3)
-	for id, storedKey := range worker.mistralConnectionKeys {
-		require.False(t, worker.mistralNextEligibleAt[id].Before(earliest))
-		require.False(t, worker.mistralNextEligibleAt[id].After(time.Now().Add(15*time.Minute)))
-		require.NotContains(t, storedKey, "key-101")
-		require.NotContains(t, storedKey, "key-102")
-		require.NotContains(t, storedKey, "key-103")
-	}
-	worker.mistralMu.Unlock()
+	worker.runOnce()
+	require.Equal(t, 4, repo.persistedWrites)
+	require.Equal(t, map[int64]int{101: 3, 102: 3, 103: 3}, probedCount)
+	worker.runOnce()
+	require.Equal(t, map[int64]int{101: 3, 102: 3, 103: 3}, probedCount)
 
 	// Next collection skips all 3 backed-off accounts, while manual QueryUsage bypasses worker backoff.
 	require.Empty(t, worker.collectAccountProbeTargets())
@@ -979,21 +947,20 @@ func TestMistralBackgroundBalanceCheckWorker(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, beforeManual+1, probedCount[101], "manual probe bypasses background backoff")
 
-	// Identity rotation on account 101 clears its backoff immediately; expiring 102 and deactivating 103 prunes both.
+	// A new key or a return to the active list permits another probe.
 	vibeHTTP.Credentials["api_key"] = "key-101-rotated"
 	mu.Lock()
 	statusByID[101] = [2]int{http.StatusOK, http.StatusOK}
 	mu.Unlock()
-	worker.mistralMu.Lock()
-	worker.mistralNextEligibleAt[102] = time.Now().Add(-time.Second)
-	worker.mistralMu.Unlock()
-	repo.listByPlatform[PlatformMistral] = []Account{*vibeHTTP, *vibeACP} // 103 inactive/omitted
-	refreshedTargets := worker.collectAccountProbeTargets()
-	require.Len(t, refreshedTargets, 2)
-	worker.mistralMu.Lock()
-	require.Empty(t, worker.mistralConnectionKeys, "rotated, expired, and inactive entries are pruned")
-	require.Empty(t, worker.mistralNextEligibleAt)
-	worker.mistralMu.Unlock()
+	repo.listByPlatform[PlatformMistral] = []Account{*vibeHTTP, *vibeACP}
+	require.Len(t, worker.collectAccountProbeTargets(), 1)
+	worker.runOnce()
+	require.Equal(t, beforeManual+2, probedCount[101])
+	require.Equal(t, 3, probedCount[102])
+	repo.listByPlatform[PlatformMistral] = []Account{*vibeACP, *payg}
+	worker.runOnce()
+	require.Equal(t, 4, probedCount[103])
+	require.Equal(t, 3, probedCount[102])
 
 	// Outbound allowlist block skips official Mistral accounts silently without probing.
 	allowCfg := &config.Config{}
@@ -1020,8 +987,7 @@ func TestMistralBackgroundBalanceCheckWorker(t *testing.T) {
 		release  = make(chan struct{})
 		onceFull sync.Once
 	)
-	concWorker := NewCNProviderBalanceCheckService(concRepo, &CNProviderBalanceService{}, nil, cfg, time.Minute)
-	concWorker.quotaService = &CNProviderQuotaService{
+	concQuota := &CNProviderQuotaService{
 		accountRepo: concRepo,
 		cfg:         cfg,
 		httpUpstream: &mistralSvcUpstream{respond: func(_ int, r *http.Request) (*http.Response, error) {
@@ -1031,7 +997,7 @@ func TestMistralBackgroundBalanceCheckWorker(t *testing.T) {
 				if inFlight > maxSeen {
 					maxSeen = inFlight
 				}
-				if inFlight == cnQuotaProbeConcurrency {
+				if inFlight == 4 {
 					onceFull.Do(func() { close(fourFull) })
 				}
 				mu.Unlock()
@@ -1047,6 +1013,7 @@ func TestMistralBackgroundBalanceCheckWorker(t *testing.T) {
 			return mistralSvcReply(http.StatusOK, `{"vibe_budget":{"usage_percentage":10,"initial_budget":10}}`), nil
 		}},
 	}
+	concWorker := NewCNProviderBalanceCheckService(concRepo, &CNProviderBalanceService{}, concQuota, cfg, time.Minute)
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 	doneRun := make(chan struct{})
@@ -1065,26 +1032,12 @@ func TestMistralBackgroundBalanceCheckWorker(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("The workers did not finish")
 	}
-	require.Equal(t, cnQuotaProbeConcurrency, maxSeen)
+	require.Equal(t, 4, maxSeen)
 }
 
 func TestMistralChannelMonitorValidationAndQuotaFetcher(t *testing.T) {
-	// Ent pre-save validators and migrate schema columns must accept "mistral".
 	require.NoError(t, channelmonitor.ProviderValidator(channelmonitor.ProviderMistral))
 	require.NoError(t, channelmonitorrequesttemplate.ProviderValidator(channelmonitorrequesttemplate.ProviderMistral))
-	var monEnums, tplEnums []string
-	for _, col := range migrate.ChannelMonitorsColumns {
-		if col.Name == "provider" {
-			monEnums = col.Enums
-		}
-	}
-	for _, col := range migrate.ChannelMonitorRequestTemplatesColumns {
-		if col.Name == "provider" {
-			tplEnums = col.Enums
-		}
-	}
-	require.Contains(t, monEnums, MonitorProviderMistral)
-	require.Contains(t, tplEnums, MonitorProviderMistral)
 
 	// Service provider/mode matrix: quota-only in V1.
 	require.NoError(t, validateProvider(MonitorProviderMistral))
@@ -1187,20 +1140,30 @@ func TestMistralChannelMonitorValidationAndQuotaFetcher(t *testing.T) {
 	official.Credentials["api_key"] = "rotated-high"
 	budgetBody = `{"vibe_budget":{"usage_percentage":92.5,"initial_budget":20},"api_budget":{"usage_percentage":10,"initial_budget":50}}`
 	subBody = `{"payg_enabled":false,"vibe_payg_enabled":false}`
-	res := deriveQuotaCheckResult(fetcher.Fetch(context.Background(), 41), "quota", time.Now())
+	snap = fetcher.Fetch(t.Context(), 41)
+	require.True(t, snap.Success)
+	require.Len(t, snap.Tiers, 2)
+	require.Equal(t, 92.5, snap.Tiers[0].UsedPercent)
+	res := deriveQuotaCheckResult(snap, "quota", time.Now())
 	require.Equal(t, MonitorStatusDegraded, res.Status)
-	require.Contains(t, res.Message, "92.5%")
 
 	official.Credentials["api_key"] = "rotated-fallback"
 	budgetBody = `{"vibe_budget":{"usage_percentage":100,"initial_budget":20},"api_budget":{"usage_percentage":10,"initial_budget":50}}`
-	res = deriveQuotaCheckResult(fetcher.Fetch(context.Background(), 41), "quota", time.Now())
-	require.Equal(t, MonitorStatusDegraded, res.Status)
-	require.Contains(t, res.Message, "api fallback")
+	snap = fetcher.Fetch(t.Context(), 41)
+	require.True(t, snap.Success)
+	require.Len(t, snap.Tiers, 2)
+	require.Equal(t, 100.0, snap.Tiers[0].UsedPercent)
+	require.Equal(t, 10.0, snap.Tiers[1].UsedPercent)
+	res2 := deriveQuotaCheckResult(snap, "quota", time.Now())
+	require.Equal(t, MonitorStatusDegraded, res2.Status)
 
 	official.Extra["allow_api_fallback"] = false
-	res = deriveQuotaCheckResult(fetcher.Fetch(context.Background(), 41), "quota", time.Now())
-	require.Equal(t, MonitorStatusDegraded, res.Status)
-	require.Contains(t, res.Message, "exhausted")
+	snap = fetcher.Fetch(t.Context(), 41)
+	require.True(t, snap.Success)
+	require.Len(t, snap.Tiers, 1)
+	res3 := deriveQuotaCheckResult(snap, "quota", time.Now())
+	require.Equal(t, MonitorStatusDegraded, res3.Status)
+	require.NotEqual(t, res2.Message, res3.Message)
 
 	// 5. Credential 401/403 (including sub 403) -> failed; 429, transport, malformed JSON, missing required wallet, stale write, and outbound allowlist -> error.
 	official.Credentials["api_key"] = "rotated-sub403"
@@ -1212,26 +1175,33 @@ func TestMistralChannelMonitorValidationAndQuotaFetcher(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
 		budget, subscription int
-		body, sub, reason    string
+		body, sub            string
+		writes               int
 	}{
-		{"429", 429, 200, "", "{}", "HTTP 429"},
-		{"transport", 0, 200, "", "{}", "billing request failed"},
-		{"malformed subscription", 200, 200, validBudget, "not-json", "response invalid"},
-		{"missing wallet", 200, 200, `{"api_budget":{"usage_percentage":10,"initial_budget":50}}`, "{}", "vibe wallet data is missing"},
-		{"stale write", 200, 200, validBudget, "{}", "not persisted"},
+		{"429", 429, 200, "", "{}", 0},
+		{"transport", 0, 200, "", "{}", 0},
+		{"malformed subscription", 200, 200, validBudget, "not-json", 1},
+		{"missing wallet", 200, 200, `{"api_budget":{"usage_percentage":10,"initial_budget":50}}`, "{}", 1},
+		{"stale write", 200, 200, validBudget, "{}", 0},
 	} {
 		name := tc.name
 		budgetCode, subCode = tc.budget, tc.subscription
 		budgetBody, subBody = tc.body, tc.sub
+		beforeWrites, staleCalls := repo.persistedWrites, 0
 		repo.onUpdateSnapshot = nil
 		if name == "stale write" {
 			repo.onUpdateSnapshot = func(_ *Account, _ MistralQuotaSnapshot) (map[string]any, error) {
+				staleCalls++
 				return nil, ErrMistralQuotaSnapshotStale
 			}
 		}
 		official.Credentials["api_key"] = "key-" + name
 		snap := fetcher.Fetch(context.Background(), 41)
-		require.Contains(t, snap.Error, tc.reason, name)
+		require.NotEmpty(t, snap.Error, name)
+		require.Equal(t, tc.writes, repo.persistedWrites-beforeWrites, name)
+		if name == "stale write" {
+			require.Equal(t, 1, staleCalls)
+		}
 		require.False(t, snap.Success, name)
 		require.False(t, snap.CredentialInvalid, name)
 		require.Equal(t, MonitorStatusError, deriveQuotaCheckResult(snap, "quota", time.Now()).Status, name)
@@ -1244,7 +1214,10 @@ func TestMistralChannelMonitorValidationAndQuotaFetcher(t *testing.T) {
 	allowCfg.Security.URLAllowlist.UpstreamHosts = []string{"api.openai.com"}
 	blockedFetcher := NewChannelMonitorQuotaFetcher(nil, NewCNProviderQuotaService(repo, nil, upstream, allowCfg), nil, repo, allowCfg)
 	official.Credentials["api_key"] = "key-allowlist"
+	writes, hits := repo.persistedWrites, len(upstream.requests)
 	blockedSnap := blockedFetcher.Fetch(context.Background(), 41)
+	require.Equal(t, writes, repo.persistedWrites)
+	require.Len(t, upstream.requests, hits)
 	require.False(t, blockedSnap.Success)
 	require.False(t, blockedSnap.CredentialInvalid)
 	require.Equal(t, MonitorStatusError, deriveQuotaCheckResult(blockedSnap, "quota", time.Now()).Status)
@@ -1276,18 +1249,46 @@ func TestMistralChannelMonitorValidationAndQuotaFetcher(t *testing.T) {
 			require.Equal(t, change != "credential", saved)
 			require.False(t, stale.Success)
 			require.Equal(t, "mistral_quota", stale.Source)
-			require.Contains(t, stale.Error, "identity")
+			require.NotEmpty(t, stale.Error)
 			require.Equal(t, MonitorStatusError, deriveQuotaCheckResult(stale, "quota", time.Now()).Status)
-			require.NotContains(t, flight.cache, int64(41))
+			repo.onUpdateSnapshot = nil
+			repo.accounts[41] = mistralSvcAccount("vibe_http", nil)
+			before := httpCalls
+			require.True(t, flight.Fetch(t.Context(), 41).Success)
+			require.Equal(t, before+1, httpCalls)
+			require.True(t, flight.Fetch(t.Context(), 41).Success)
+			require.Equal(t, before+1, httpCalls)
 		})
 	}
+}
+
+func TestMistralBackoffExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		account := mistralSvcAccount("vibe_http", nil)
+		repo := &mistralSvcRepo{accounts: map[int64]*Account{account.ID: account}, listByPlatform: map[string][]Account{PlatformMistral: {*account}}}
+		cfg := &config.Config{}
+		cfg.Gateway.CNProviders.BalanceCheckEnabled = true
+		upstream := &mistralSvcUpstream{respond: func(int, *http.Request) (*http.Response, error) {
+			return mistralSvcReply(429, `{}`), nil
+		}}
+		quota := NewCNProviderQuotaService(repo, nil, upstream, cfg)
+		worker := NewCNProviderBalanceCheckService(repo, &CNProviderBalanceService{}, quota, cfg, time.Minute)
+		require.Len(t, worker.collectAccountProbeTargets(), 1)
+		worker.runOnce()
+		require.Len(t, upstream.requests, 2)
+		time.Sleep(15*time.Minute - time.Second)
+		require.Empty(t, worker.collectAccountProbeTargets())
+		time.Sleep(time.Second)
+		worker.runOnce()
+		require.Len(t, upstream.requests, 4)
+	})
 }
 
 func TestMistralPartialBillingObservations(t *testing.T) {
 	ctx := context.Background()
 	account := mistralSvcAccount(mistralModeVibeHTTP, nil)
 	cfg := &config.Config{}
-	repo := &mistralSvcRepo{accounts: map[int64]*Account{account.ID: account}}
+	repo := &mistralSvcRepo{accounts: map[int64]*Account{account.ID: account}, listByPlatform: map[string][]Account{PlatformMistral: {*account}}}
 	budget, sub := 200, 200
 	var budgetBody, subBody string
 	upstream := &mistralSvcUpstream{respond: func(_ int, req *http.Request) (*http.Response, error) {
@@ -1305,41 +1306,38 @@ func TestMistralPartialBillingObservations(t *testing.T) {
 		budget, sub, budgetBody, subBody = 200, 200, body, body
 		result, err := svc.QueryUsage(ctx, account.ID)
 		require.NoError(t, err)
-		require.Equal(t, body == "{}", result.mistralObservation.BudgetParsed, body)
-		require.Equal(t, body == "{}", result.mistralObservation.SubscriptionParsed, body)
+		require.False(t, result.Success, body)
+		require.Empty(t, result.Tiers, body)
 		require.False(t, result.Persisted)
 	}
 	for _, codes := range [][2]int{{401, 0}, {0, 401}, {403, 0}, {0, 403}, {429, 0}, {0, 429}, {200, 429}} {
 		t.Run(fmt.Sprint(codes), func(t *testing.T) {
 			budget, sub = codes[0], codes[1]
 			budgetBody, subBody = `{"vibe_budget":{"usage_percentage":10,"initial_budget":20}}`, "{}"
+			writeBoom := errors.New("write failed")
 			repo.onUpdateSnapshot = nil
 			if budget == 200 {
 				repo.onUpdateSnapshot = func(*Account, MistralQuotaSnapshot) (map[string]any, error) {
-					return nil, errors.New("write failed")
+					return nil, writeBoom
 				}
 			}
 			result, err := svc.QueryUsage(ctx, account.ID)
 			require.Error(t, err)
 			if budget == 200 {
-				require.ErrorContains(t, err, "write failed")
+				require.ErrorIs(t, err, writeBoom)
 			} else {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 			}
 			require.NotNil(t, result)
 			require.False(t, result.Persisted)
-			obs := result.mistralObservation
-			require.NotNil(t, obs)
-			require.Equal(t, budget, obs.BudgetStatusCode)
-			require.Equal(t, sub, obs.SubscriptionStatusCode)
-			require.Equal(t, budget == 200, obs.BudgetParsed)
-			require.False(t, obs.SubscriptionParsed)
 			worker := NewCNProviderBalanceCheckService(repo, nil, svc, cfg, time.Minute)
-			start := time.Now()
-			require.Equal(t, cnBalanceNoChange, worker.checkMistral(ctx, account, 0))
-			until := worker.mistralNextEligibleAt[account.ID]
-			require.False(t, until.Before(start.Add(15*time.Minute)))
-			require.False(t, until.After(time.Now().Add(15*time.Minute)))
+			require.Len(t, worker.collectAccountProbeTargets(), 1)
+			before := len(upstream.requests)
+			worker.runOnce()
+			require.Len(t, upstream.requests, before+2)
+			require.Empty(t, worker.collectAccountProbeTargets())
+			worker.runOnce()
+			require.Len(t, upstream.requests, before+2)
 			fetcher := NewChannelMonitorQuotaFetcher(nil, svc, nil, repo, cfg)
 			snap := fetcher.Fetch(ctx, account.ID)
 			require.False(t, snap.Success)

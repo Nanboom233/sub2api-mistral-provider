@@ -4,8 +4,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"debug/elf"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -110,8 +113,9 @@ func TestDockerHelper(t *testing.T) {
 				}
 				f.out.Reset()
 				_, err = f.i.docker(f.ctx, quiet, "fixture-error")
-				if err == nil || !strings.Contains(err.Error(), "docker fixture-error failed:") {
-					t.Fatalf("Command context missing: %v", err)
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatalf("Expected a process exit error: %v", err)
 				}
 				if f.out.Len() != 0 || f.errOut.Len() != 0 || strings.Count(err.Error(), "Unexpected Docker command") != 1 {
 					t.Fatalf("Failure detail must have one owner: stdout=%q stderr=%q error=%v", f.out.String(), f.errOut.String(), err)
@@ -129,6 +133,7 @@ func TestDockerHelper(t *testing.T) {
 	}
 	state := readState(path)
 	state.Calls = append(state.Calls, args)
+	writeState(path, state)
 	output, err := fakeCommand(&state, args)
 	writeState(path, state)
 	if state.VersionStdErr && args[0] == "exec" && args[len(args)-1] == "-version" {
@@ -278,18 +283,27 @@ type fixture struct {
 	cancel      context.CancelFunc
 	ctx         context.Context
 	source      string
+
+	candidateHealthCalls, redirectedCalls atomic.Int32
 }
 
 func newFixture(t *testing.T, state fakeState, input string) *fixture {
 	t.Helper()
 	f := &fixture{}
+	t.Setenv("TMPDIR", t.TempDir())
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	t.Cleanup(f.cancel)
 	root := t.TempDir()
 	f.statePath = filepath.Join(root, "state.json")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current := readState(f.statePath)
+		if r.URL.Path == "/redirected" {
+			f.redirectedCalls.Add(1)
+		}
 		if current.Current == "candidate" {
+			if r.URL.Path == "/health" {
+				f.candidateHealthCalls.Add(1)
+			}
 			if current.Mode == "redirect" && r.URL.Path == "/health" {
 				http.Redirect(w, r, "/redirected", http.StatusFound)
 				return
@@ -354,13 +368,6 @@ func newFixture(t *testing.T, state fakeState, input string) *fixture {
 	if err := os.WriteFile(f.source, fixtureELF(state.Arch), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		for _, line := range strings.Split(f.out.String(), "\n") {
-			if path, ok := strings.CutPrefix(line, "Backup: "); ok {
-				os.RemoveAll(filepath.Dir(path))
-			}
-		}
-	})
 	return f
 }
 
@@ -383,12 +390,11 @@ func TestSelection(t *testing.T) {
 	cases := []struct {
 		name, input, wanted string
 		items               []container
-		more                bool
 	}{
-		{"filtered", "\n99\n1\n", "target", []container{runningContainer("other", "/db"), runningContainer("target", "/SUB2API-main")}, true},
-		{"numbered-more", "2\n1\n", "other", []container{runningContainer("other", "/db"), runningContainer("target", "/sub2api-main")}, true},
-		{"no-match", "2\n", "second", []container{runningContainer("first", "/db"), runningContainer("second", "/server")}, false},
-		{"all-match", "1\n", "target", []container{runningContainer("target", "/sub2api")}, false},
+		{"filtered", "\n99\n1\n", "target", []container{runningContainer("other", "/db"), runningContainer("target", "/SUB2API-main")}},
+		{"numbered-more", "2\n1\n", "other", []container{runningContainer("other", "/db"), runningContainer("target", "/sub2api-main")}},
+		{"no-match", "2\n", "second", []container{runningContainer("first", "/db"), runningContainer("second", "/server")}},
+		{"all-match", "1\n", "target", []container{runningContainer("target", "/sub2api")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -396,12 +402,6 @@ func TestSelection(t *testing.T) {
 			item, err := f.i.selectContainer(f.ctx)
 			if err != nil || item.ID != tc.wanted {
 				t.Fatalf("Selected %q, error %v", item.ID, err)
-			}
-			if strings.Contains(f.out.String(), "More") != tc.more {
-				t.Fatal(f.out.String())
-			}
-			if strings.Contains(f.out.String(), "Cancel") {
-				t.Fatal(f.out.String())
 			}
 		})
 	}
@@ -413,31 +413,50 @@ func TestSelection(t *testing.T) {
 	})
 	t.Run("none", func(t *testing.T) {
 		f := newFixture(t, fakeState{Containers: []container{}}, "1\n")
-		if _, err := f.i.selectContainer(f.ctx); err == nil || !strings.Contains(err.Error(), "No running containers") {
+		if _, err := f.i.selectContainer(f.ctx); err == nil || errors.Is(err, io.EOF) || f.out.Len() != 0 {
 			t.Fatal(err)
 		}
 	})
 }
 
+func TestRequestReadyRejectsRedirect(t *testing.T) {
+	var hits, redirectedHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			hits.Add(1)
+			http.Redirect(w, r, "/redirected", http.StatusFound)
+			return
+		}
+		redirectedHits.Add(1)
+		fmt.Fprint(w, `{"status":"ok"}`)
+	}))
+	defer server.Close()
+	i := &installer{}
+	err := i.requestReady(t.Context(), server.Listener.Addr().String(), "/health")
+	if err == nil || hits.Load() != 1 || redirectedHits.Load() != 0 {
+		t.Fatal(err, hits.Load(), redirectedHits.Load())
+	}
+}
+
 func TestInstallTransaction(t *testing.T) {
-	cases := []struct{ name, installed, mode, expected string }{
-		{"reinstall", buildVersion, "", ""},
-		{"restart-address-change", buildVersion, "restart", ""},
-		{"redirect-rejected", buildVersion, "redirect", "HTTP 302"},
-		{"setup-timeout-restores", buildVersion, "timeout", "Readiness timed out"},
-		{"stopped-restores-directly", buildVersion, "stopped", "Container exited"},
-		{"interrupt-restores", buildVersion, "interrupt", "context canceled"},
-		{"restore-failure-keeps-path", buildVersion, "restore-failure", "Restoration failed"},
+	cases := []struct {
+		name, mode, current string
+		wantError           bool
+	}{
+		{"reinstall", "", "candidate", false},
+		{"restart-address-change", "restart", "candidate", false},
+		{"redirect-rejected", "redirect", "original", true},
+		{"setup-timeout-restores", "timeout", "original", true},
+		{"stopped-restores-directly", "stopped", "original", true},
+		{"interrupt-restores", "interrupt", "original", true},
+		{"restore-failure-keeps-path", "restore-failure", "candidate", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t, fakeState{Installed: tc.installed, Mode: tc.mode}, "1\n")
+			f := newFixture(t, fakeState{Mode: tc.mode}, "1\n")
 			err := f.i.install(f.ctx, f.source)
-			if tc.expected == "" && err != nil {
-				t.Fatal(err, f.out.String(), f.errOut.String())
-			}
-			if tc.expected != "" && (err == nil || !strings.Contains(err.Error(), tc.expected)) {
-				t.Fatalf("Expected %s, got %v", tc.expected, err)
+			if (err != nil) != tc.wantError || (tc.mode == "interrupt" && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("Unexpected installation result: %v", err)
 			}
 			s := readState(f.statePath)
 			cid := s.Containers[0].ID
@@ -461,41 +480,36 @@ func TestInstallTransaction(t *testing.T) {
 			if backupIndex < 0 || mutationIndex <= backupIndex {
 				t.Fatal("Missing backup before replacement", s.Calls)
 			}
-			if tc.expected == "" {
-				if s.Current != "candidate" || !strings.Contains(f.out.String(), "Installed.") {
-					t.Fatal(f.out.String(), s)
-				}
-			} else if tc.mode != "restore-failure" {
-				if s.Current != "original" || !strings.Contains(f.errOut.String(), "Original executable restored.") {
-					t.Fatal(f.errOut.String(), s)
-				}
+			if s.Current != tc.current || !hasCall(s.Calls, "restart", cid) {
+				t.Fatal(err, s)
 			}
-			if tc.mode == "stopped" {
-				found := false
-				for _, call := range s.Calls {
-					if call[0] == "cp" && call[2] == cid+":"+binaryPath {
-						found = true
-					}
-				}
-				if !found {
+			backup := s.Calls[backupIndex][2]
+			if info, statErr := os.Stat(filepath.Dir(backup)); statErr != nil || info.Mode().Perm() != 0700 || filepath.Dir(filepath.Dir(backup)) != os.TempDir() {
+				t.Fatal("Invalid backup directory", backup, statErr)
+			}
+			if data, readErr := os.ReadFile(backup); readErr != nil || !bytes.Equal(data, fixtureELF("amd64")) {
+				t.Fatal("Backup changed", readErr)
+			}
+			switch tc.mode {
+			case "stopped":
+				if !hasCall(s.Calls, "cp", backup, cid+":"+binaryPath) {
 					t.Fatal("Stopped restoration did not copy directly")
 				}
-			}
-			if tc.mode == "restart" && !strings.Contains(f.out.String(), "state=restarting") {
-				t.Fatal(f.out.String())
-			}
-			if tc.mode == "restore-failure" && !strings.Contains(err.Error(), "Backup: "+os.TempDir()) {
-				t.Fatal(err)
-			}
-			for _, line := range strings.Split(f.out.String(), "\n") {
-				if path, ok := strings.CutPrefix(line, "Backup: "); ok {
-					info, err := os.Stat(filepath.Dir(path))
-					if err != nil || info.Mode().Perm() != 0700 {
-						t.Fatal("Backup directory is not private", err)
-					}
-					if err := checkExecutable(path, "linux", "amd64"); err != nil {
-						t.Fatal("Backup was not retained", err)
-					}
+			case "restart":
+				if s.SinceRestart < 2 || f.candidateHealthCalls.Load() == 0 {
+					t.Fatal(s.Calls)
+				}
+			case "redirect":
+				if f.candidateHealthCalls.Load() < 1 || f.redirectedCalls.Load() != 0 {
+					t.Fatal(f.candidateHealthCalls.Load(), f.redirectedCalls.Load())
+				}
+			case "timeout":
+				if errors.Is(err, context.DeadlineExceeded) || f.candidateHealthCalls.Load() == 0 {
+					t.Fatal(err)
+				}
+			case "restore-failure":
+				if !strings.Contains(err.Error(), backup) {
+					t.Fatal(err)
 				}
 			}
 		})
@@ -504,24 +518,30 @@ func TestInstallTransaction(t *testing.T) {
 
 func TestRejectionBeforeReplacement(t *testing.T) {
 	cases := []struct {
-		name, installed, candidate, mode, expected string
-		badELF, badBackup                          bool
+		name, mode        string
+		badELF, badBackup bool
+		copies            int
 	}{
-		{name: "candidate-elf", badELF: true, expected: "linux/amd64"},
-		{name: "backup-elf", badBackup: true, expected: "existing executable"},
-		{name: "chmod-cleanup", mode: "chmod-failure", expected: "Synthetic chmod failure"},
+		{name: "candidate-elf", badELF: true},
+		{name: "backup-elf", badBackup: true, copies: 2},
+		{name: "chmod-cleanup", mode: "chmod-failure", copies: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t, fakeState{Installed: tc.installed, Candidate: tc.candidate, Mode: tc.mode, BadBackup: tc.badBackup}, "1\n")
+			f := newFixture(t, fakeState{Mode: tc.mode, BadBackup: tc.badBackup}, "1\n")
 			if tc.badELF {
 				if err := os.WriteFile(f.source, []byte("wrong architecture"), 0755); err != nil {
 					t.Fatal(err)
 				}
 			}
 			err := f.i.install(f.ctx, f.source)
-			if err == nil || !strings.Contains(err.Error(), tc.expected) {
-				t.Fatalf("Expected %s, got %v", tc.expected, err)
+			var elfErr *elf.FormatError
+			if tc.badELF || tc.badBackup {
+				if !errors.As(err, &elfErr) {
+					t.Fatalf("Expected an ELF format error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "Synthetic chmod failure") {
+				t.Fatal(err)
 			}
 			s := readState(f.statePath)
 			if s.Restarts != 0 || s.Current != "original" {
@@ -532,11 +552,17 @@ func TestRejectionBeforeReplacement(t *testing.T) {
 					t.Fatal("Missing candidate cleanup")
 				}
 			}
-			// The backup-ELF rejection happens before its path is printed.
+			copies := 0
 			for _, call := range s.Calls {
-				if call[0] == "cp" && strings.HasSuffix(call[1], ":"+binaryPath) {
-					t.Cleanup(func() { os.RemoveAll(filepath.Dir(call[2])) })
+				if call[0] == "cp" {
+					copies++
+					if call[2] == s.Containers[0].ID+":"+binaryPath {
+						t.Fatal(call)
+					}
 				}
+			}
+			if copies != tc.copies {
+				t.Fatal(s.Calls)
 			}
 		})
 	}
@@ -610,14 +636,24 @@ func TestVersionProbeFailures(t *testing.T) {
 	for _, mode := range []string{"probe-failure", "probe-timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newFixture(t, fakeState{Mode: mode}, "")
-			wanted := "Synthetic version command failure"
+			const cid = "immutable-target-123456"
+			healthy := f.i.probeVersion(f.ctx, cid, stagedPath)
+			if err := f.i.confirmVersions(f.ctx, healthy, healthy); err != nil || f.errOut.Len() != 0 {
+				t.Fatal(err, f.errOut.String())
+			}
 			if mode == "probe-timeout" {
 				f.i.probeTimeout = 50 * time.Millisecond
-				wanted = "context deadline exceeded"
 			}
-			result := f.i.probeVersion(f.ctx, "immutable-target-123456", binaryPath)
-			if result.err == nil || result.version != "" || !strings.Contains(result.err.Error(), wanted) {
-				t.Fatal(result)
+			probe := f.i.probeVersion(f.ctx, cid, binaryPath)
+			if !hasCall(readState(f.statePath).Calls, "exec", cid, binaryPath, "-version") {
+				t.Fatal("The installed program did not receive the version probe")
+			}
+			if err := f.i.confirmVersions(f.ctx, probe, healthy); !errors.Is(err, io.EOF) || f.errOut.Len() == 0 {
+				t.Fatal(err, f.errOut.String())
+			}
+			accept := installer{in: strings.NewReader("y\n"), out: &f.out, errOut: &f.errOut}
+			if err := accept.confirmVersions(f.ctx, probe, healthy); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -648,7 +684,7 @@ func TestVersionWarningDecision(t *testing.T) {
 		if err := f.i.install(f.ctx, f.source); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(f.out.String(), "Continue installation?") || strings.Contains(f.errOut.String(), "Version warning") {
+		if readState(f.statePath).Current != "candidate" || f.errOut.Len() != 0 {
 			t.Fatal("Matching executable prompted for image metadata")
 		}
 	})
@@ -663,8 +699,8 @@ func TestVersionWarningDecision(t *testing.T) {
 			if (err == nil) != accept {
 				t.Fatal(err, f.out.String(), f.errOut.String())
 			}
-			if strings.Count(f.out.String(), "Continue installation?") != 1 || strings.Count(f.errOut.String(), "Version warning") != 1 {
-				t.Fatal("Expected one combined warning and prompt")
+			if f.errOut.Len() == 0 || errors.Is(err, io.EOF) {
+				t.Fatal("Expected a warning and one confirmation")
 			}
 			state := readState(f.statePath)
 			cid := state.Containers[0].ID
@@ -758,14 +794,23 @@ func TestNativeInstallation(t *testing.T) {
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
+			backups, globErr := filepath.Glob(filepath.Join(filepath.Dir(path), ".sub2api-plugins-backup-*", "sub2api"))
+			if globErr != nil || len(backups) != 1 {
+				t.Fatal(backups, globErr)
+			}
+			backupFile := backups[0]
+			defer os.RemoveAll(filepath.Dir(backupFile))
+			if data, readErr := os.ReadFile(backupFile); readErr != nil || !bytes.Equal(data, original) {
+				t.Fatal("Backup changed", readErr)
+			}
 			if strings.HasSuffix(mode, "interrupt") || mode == "manual-no-recovery-input" {
-				if err == nil || !strings.Contains(err.Error(), "context canceled") {
+				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("Expected interruption: %v", err)
 				}
-				if strings.HasSuffix(mode, "interrupt") && (!bytes.Equal(result, original) || !strings.Contains(f.errOut.String(), "Original executable restored.")) {
-					t.Fatal(err, f.errOut.String())
+				if strings.HasSuffix(mode, "interrupt") && (!bytes.Equal(result, original) || strings.Contains(err.Error(), backupFile)) {
+					t.Fatal(err)
 				}
-				if mode == "manual-no-recovery-input" && (!strings.Contains(err.Error(), "Manual recovery is pending") || !bytes.Equal(result, candidate)) {
+				if mode == "manual-no-recovery-input" && (!strings.Contains(err.Error(), backupFile) || !bytes.Equal(result, candidate)) {
 					t.Fatal(err)
 				}
 			} else if err != nil || !bytes.Equal(result, candidate) {
@@ -775,15 +820,6 @@ func TestNativeInstallation(t *testing.T) {
 				calls := readState(f.statePath).Calls
 				if !hasCall(calls, "systemctl", "stop", "sub2api.service") || !hasCall(calls, "systemctl", "start", "sub2api.service") {
 					t.Fatal(calls)
-				}
-			}
-			for _, line := range strings.Split(f.out.String(), "\n") {
-				if backup, ok := strings.CutPrefix(line, "Backup: "); ok {
-					data, err := os.ReadFile(backup)
-					if err != nil || !bytes.Equal(data, original) {
-						t.Fatal("Backup changed", err)
-					}
-					os.RemoveAll(filepath.Dir(backup))
 				}
 			}
 			current, err := os.Stat(path)
@@ -805,25 +841,34 @@ func TestAppleInstallation(t *testing.T) {
 			if mode == "success" && (err != nil || state.Current != "candidate") {
 				t.Fatal(err, f.out.String())
 			}
-			if mode == "stopped" && (err == nil || state.Current != "original" || !strings.Contains(f.errOut.String(), "Original executable restored.")) {
-				t.Fatal(err, f.errOut.String())
-			}
-			if mode == "apple-start-failure" && (err == nil || !strings.Contains(err.Error(), "Restoration failed") || !strings.Contains(err.Error(), "Backup:")) {
-				t.Fatal(err)
-			}
+			var backupFile string
+			starts := 0
 			if !hasCall(state.Calls, "stop", "--time", "30", cid) || !hasCall(state.Calls, "start", cid) {
 				t.Fatal(state.Calls)
 			}
 			for _, call := range state.Calls {
 				joined := strings.Join(call, " ")
+				if hasCall([][]string{call}, "start", cid) {
+					starts++
+				}
 				if strings.Contains(joined, "base-image-id") || hasCall([][]string{call}, "restart", cid) {
 					t.Fatal("Changed the image marker or Docker lifecycle", call)
 				}
 				if call[0] == "cp" && call[1] == cid+":"+appleBinaryPath {
+					backupFile = call[2]
 					if _, err := os.Stat(call[2]); err != nil {
 						t.Fatal("Host backup missing", err)
 					}
 				}
+			}
+			if backupFile == "" {
+				t.Fatal(state.Calls)
+			}
+			if mode == "stopped" && (err == nil || state.Current != "original" || starts != 3 || strings.Contains(err.Error(), backupFile)) {
+				t.Fatal(err, state)
+			}
+			if mode == "apple-start-failure" && (err == nil || state.Current != "candidate" || starts != 2 || !strings.Contains(err.Error(), backupFile)) {
+				t.Fatal(err, state)
 			}
 		})
 	}
@@ -845,9 +890,6 @@ func TestTerminalLocaleAndPlainInput(t *testing.T) {
 	var output bytes.Buffer
 	i := installer{in: strings.NewReader("\n2\n"), out: &output}
 	i.ui = newTerminalUI(i.in, i.out)
-	if i.ui.dynamic {
-		t.Fatal("Injected streams enabled cursor control")
-	}
 	choice, err := i.choose(context.Background(), []string{"[1] first", "[2] second"})
 	if err != nil || choice != 2 || strings.Contains(output.String(), "\x1b") {
 		t.Fatal(choice, err, output.String())

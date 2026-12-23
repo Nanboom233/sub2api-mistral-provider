@@ -60,8 +60,14 @@ func TestMistralGatewayModelsAndRetrieve(t *testing.T) {
 		return modelIDsForTest(resp.Data)
 	}
 
-	require.Equal(t, service.DefaultMistralModelIDs(), listIDs(callModels(service.PlatformMistral, "", nil)))
-	require.Equal(t, service.DefaultMistralModelIDs(), defaultModelIDsForPlatform(service.PlatformMistral))
+	want := []string{
+		"mistral-small-latest", "mistral-large-latest", "mistral-medium-latest", "devstral-latest", "codestral-latest",
+		"mistral-vibe-cli-latest", "mistral-large-4", "mistral-small-2603", "magistral-medium-latest", "magistral-small-latest",
+		"devstral-small-latest", "pixtral-large-latest", "ministral-14b-latest", "ministral-8b-latest", "ministral-3b-latest",
+		"open-mistral-nemo", "voxtral-small-latest",
+	}
+	require.Equal(t, want, listIDs(callModels(service.PlatformMistral, "", nil)))
+	require.Equal(t, want, defaultModelIDsForPlatform(service.PlatformMistral))
 
 	getRec := callModels(service.PlatformMistral, "mistral-large-latest", nil)
 	require.Equal(t, http.StatusOK, getRec.Code)
@@ -74,6 +80,20 @@ func TestMistralGatewayModelsAndRetrieve(t *testing.T) {
 	allow := []string{"mistral-small-latest", "codestral-latest"}
 	require.Equal(t, allow, listIDs(callModels(service.PlatformMistral, "", allow)))
 	require.Contains(t, listIDs(callModels(service.PlatformComposite, "", nil)), "mistral-large-latest")
+
+	t.Run("ChannelModelFilter restricts the default catalog", func(t *testing.T) {
+		allowed := []string{"mistral-small-latest"}
+		channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
+			channels: []service.Channel{{
+				ID: 1, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
+				ModelPricing: []service.ChannelModelPricing{{Platform: service.PlatformMistral, Models: allowed}},
+			}},
+			platforms: map[int64]string{groupID: service.PlatformMistral},
+		}, nil, nil, nil, nil)
+		h = newGatewayModelsHandlerWithChannel(repo, channels)
+		require.Equal(t, allowed, listIDs(callModels(service.PlatformMistral, "", nil)))
+		require.Equal(t, http.StatusNotFound, callModels(service.PlatformMistral, "mistral-large-latest", nil).Code)
+	})
 }
 
 // TestMistralACPAdminEndpoints invokes the AccountHandler ACP methods directly
