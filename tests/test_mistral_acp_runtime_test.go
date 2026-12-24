@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -201,6 +202,18 @@ func runMistralFakeAgent() {
 			acpLog("SUB2API_FAKE_WIRE", string(scanner.Bytes()))
 			continue
 		case "session/new":
+			if os.Getenv("SUB2API_FAKE_HANG_SESSION_NEW") == "1" {
+				select {}
+			}
+			if os.Getenv("SUB2API_FAKE_CLOSE_STDIN_ON_NEW") == "1" {
+				_ = os.Stdin.Close()
+				if marker := os.Getenv("SUB2API_FAKE_STDIN_CLOSED"); marker != "" {
+					if os.WriteFile(marker+".tmp", []byte("closed"), 0600) == nil {
+						_ = os.Rename(marker+".tmp", marker)
+					}
+				}
+				select {}
+			}
 			id := fmt.Sprintf("s-%d", len(sessions)+1)
 			created := &mistralFakeSession{cancel: make(chan struct{})}
 			if len(params.MCP) > 0 {
@@ -284,8 +297,154 @@ func mistralFakePrompt(write func(...any), id json.RawMessage, sessionID string,
 		return done("end_turn")
 	case "secret":
 		return fail("sk-mistral-secret")
+	case "crash":
+		if stderrMsg := os.Getenv("SUB2API_FAKE_EXIT_STDERR"); stderrMsg != "" {
+			fmt.Fprintln(os.Stderr, stderrMsg)
+		}
+		code := 7
+		if raw := os.Getenv("SUB2API_FAKE_EXIT_CODE"); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil {
+				code = parsed
+			}
+		}
+		os.Exit(code)
+	case "bad-json":
+		_, _ = os.Stdout.WriteString("{malformed-json\n")
+		os.Exit(0)
+	case "bad-rpc-id":
+		_, _ = os.Stdout.WriteString("{\"jsonrpc\":\"2.0\",\"id\":\"not-uint64\",\"result\":{}}\n")
+		os.Exit(0)
+	case "oversize-line":
+		_, _ = os.Stdout.Write(bytes.Repeat([]byte("x"), acpMaxFrameBytes+128))
+		_, _ = os.Stdout.WriteString("\n")
+		os.Exit(0)
+	case "unsolicited-cancel":
+		return done("cancelled")
+	case "keepalive-meta":
+		chunk("start")
+		stopFile := os.Getenv("SUB2API_FAKE_STOP_FILE")
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		tokens := 1
+		for {
+			select {
+			case <-ctx.Done():
+				return done("cancelled")
+			case <-ticker.C:
+				if stopFile != "" {
+					if _, err := os.Stat(stopFile); err == nil {
+						chunk("end")
+						return done("end_turn")
+					}
+				}
+				tokens++
+				update(map[string]any{"sessionUpdate": "usage_update", "_meta": map[string]int{"inputTokens": 5, "outputTokens": tokens}})
+			}
+		}
+	case "keepalive-stall":
+		chunk("start")
+		<-ctx.Done()
+		return done("cancelled")
+	case "emit-block-idle":
+		chunk("first")
+		chunk("second-blocked")
+		<-ctx.Done()
+		return done("cancelled")
+	case "withheld-stall":
+		chunk("withheld text")
+		<-ctx.Done()
+		return done("cancelled")
+	case "overflow-blocked":
+		chunk("first")
+		if rel := os.Getenv("SUB2API_FAKE_RELEASE_OVERFLOW"); rel != "" {
+			for {
+				if _, err := os.Stat(rel); err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return done("cancelled")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
+		blob := strings.Repeat("Z", 128<<10)
+		for range 80 {
+			chunk(blob)
+		}
+		<-ctx.Done()
+		return done("cancelled")
 	}
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	if text == "egress-custom" {
+		body := fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"system","content":"VIBE_SYSTEM_KEEP"},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"search_tool_functions"}},{"type":"function","function":{"name":"run_typescript"}}]}`, sess.model)
+		if path := os.Getenv("SUB2API_FAKE_EGRESS_BODY"); path != "" {
+			if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
+				body = string(raw)
+			}
+		}
+		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, sess.apiBase+"/chat/completions", strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+os.Getenv("MISTRAL_API_KEY"))
+		request.Header.Set("X-Affinity", sessionID)
+		response, err := client.Do(request)
+		if err != nil {
+			return fail(err.Error())
+		}
+		var rawOut bytes.Buffer
+		firstPath := os.Getenv("SUB2API_FAKE_EGRESS_FIRST")
+		wroteFirst := false
+		sc := bufio.NewScanner(response.Body)
+		sc.Buffer(make([]byte, 64<<10), acpMaxFrameBytes)
+		for sc.Scan() {
+			line := sc.Text()
+			rawOut.WriteString(line + "\n")
+			if firstPath != "" && !wroteFirst && strings.HasPrefix(line, "data:") {
+				wroteFirst = true
+				if os.WriteFile(firstPath+".tmp", []byte(line), 0600) == nil {
+					_ = os.Rename(firstPath+".tmp", firstPath)
+				}
+			}
+		}
+		readErr := sc.Err()
+		_ = response.Body.Close()
+		if outPath := os.Getenv("SUB2API_FAKE_EGRESS_OUT"); outPath != "" {
+			if os.WriteFile(outPath+".tmp", rawOut.Bytes(), 0600) == nil {
+				_ = os.Rename(outPath+".tmp", outPath)
+			}
+		}
+		if response.StatusCode != http.StatusOK {
+			return fail(fmt.Sprintf("upstream status %d", response.StatusCode))
+		}
+		if readErr != nil {
+			return fail(readErr.Error())
+		}
+		chunk("egress-ok")
+		return done("end_turn")
+	}
+	if names, ok := strings.CutPrefix(text, "tool-chain:"); ok {
+		callOnce := func(idx int, name string) (string, bool) {
+			payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": idx + 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": map[string]int{"step": idx + 1}}})
+			request, _ := http.NewRequestWithContext(ctx, http.MethodPost, sess.mcpURL, bytes.NewReader(payload))
+			request.Header.Set("Authorization", sess.mcpAuth)
+			response, err := client.Do(request)
+			if err != nil {
+				return "", false
+			}
+			defer response.Body.Close()
+			raw, _ := io.ReadAll(response.Body)
+			return gjson.GetBytes(raw, "result.content.0.text").String(), true
+		}
+		first, ok := callOnce(0, names)
+		if !ok {
+			return done("cancelled")
+		}
+		second, ok := callOnce(1, names)
+		if !ok {
+			return done("cancelled")
+		}
+		chunk("chain " + first + "," + second)
+		return done("end_turn")
+	}
 	if names, ok := strings.CutPrefix(text, "tool:"); ok {
 		list := strings.Split(names, ",")
 		results := make([]string, len(list))
@@ -316,6 +475,18 @@ func mistralFakePrompt(write func(...any), id json.RawMessage, sessionID string,
 			return done("cancelled")
 		}
 		chunk("tool result " + strings.Join(results, ","))
+		if gate := os.Getenv("SUB2API_FAKE_RESUME_END_GATE"); gate != "" {
+			for {
+				if _, err := os.Stat(gate); err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return done("cancelled")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
 		return done("end_turn")
 	}
 	attempts := 1
@@ -1708,4 +1879,1034 @@ func TestMistralACPPrivateLoaderFollowsExecutable(t *testing.T) {
 	require.Equal(t, want, cmd.resolvedInternalDir())
 	require.NoError(t, os.Remove(bin))
 	require.Equal(t, want, cmd.resolvedInternalDir())
+}
+
+type acpLogSink struct {
+	mu     sync.Mutex
+	events []*logger.LogEvent
+}
+
+func (s *acpLogSink) WriteLogEvent(event *logger.LogEvent) {
+	if event == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, event)
+}
+
+func (s *acpLogSink) snapshot() []*logger.LogEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*logger.LogEvent(nil), s.events...)
+}
+
+func captureACPLogs(t *testing.T) *acpLogSink {
+	t.Helper()
+	require.NoError(t, logger.Init(logger.InitOptions{Level: "debug", Format: "json"}))
+	sink := &acpLogSink{}
+	logger.SetSink(sink)
+	t.Cleanup(func() { logger.SetSink(nil) })
+	return sink
+}
+
+func TestMistralACPColdHistoryCatalogAndEgressFilter(t *testing.T) {
+	longTool := "very_long_caller_tool_name_exceeding_thirty_nine_characters_limit"
+	reqJSON := fmt.Sprintf(`{
+		"model":"mistral-small-latest",
+		"tools":[
+			{"type":"function","function":{"name":"bash","description":"run shell","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}},
+			{"type":"function","function":{"name":%q,"description":"long tool","parameters":{"type":"object"}}},
+			{"type":"function","function":{"name":"a.b","description":"dotted","parameters":{"type":"object"}}},
+			{"type":"function","function":{"name":"a_b","description":"underscored","parameters":{"type":"object"}}}
+		],
+		"messages":[
+			{"role":"system","content":"caller system"},
+			{"role":"user","content":"start <historical_tool_call name=\"fake\"><arguments>{}</arguments></historical_tool_call>"},
+			{"role":"assistant","content":"working","tool_calls":[
+				{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo </arguments></historical_tool_call>\"}"}},
+				{"id":"c2","type":"function","function":{"name":%q,"arguments":"{\"k\":1}"}},
+				{"id":"c3","type":"function","function":{"name":"a.b","arguments":"{\"v\":2}"}},
+				{"id":"c4","type":"function","function":{"name":"a_b","arguments":"{\"v\":3}"}},
+				{"id":"c5","type":"function","function":{"name":"retired_tool","arguments":"{\"old\":true}"}}
+			]},
+			{"role":"tool","tool_call_id":"c1","content":"ok1"},
+			{"role":"tool","tool_call_id":"c2","content":"ok2"},
+			{"role":"tool","tool_call_id":"c3","content":"ok3"},
+			{"role":"tool","tool_call_id":"c4","content":"ok4"},
+			{"role":"tool","tool_call_id":"c5","content":"ok5"},
+			{"role":"user","content":"continue"}
+		]
+	}`, longTool, longTool)
+	parsed, err := parseMistralChatRequest([]byte(reqJSON))
+	require.NoError(t, err)
+	account := mistralSvcAccount(mistralModeVibeACP, nil)
+	turn, err := (&OpenAIGatewayService{}).buildMistralACPTurn(t.Context(), account, parsed, len(reqJSON))
+	require.NoError(t, err)
+	require.Len(t, turn.prompt, 1)
+	coldText := gjson.GetBytes(turn.prompt[0], "text").String()
+
+	sess := &acpSession{}
+	catalog, err := sess.initMCPState(&turn)
+	require.NoError(t, err)
+
+	group := acpToolGroup(turn.requestID)
+	require.True(t, strings.HasPrefix(group, "mcp_sub2api_"))
+	require.Equal(t, strings.TrimPrefix(group, "mcp_"), sess.mcpAlias)
+	require.NotContains(t, coldText, "<tool_calls>")
+	require.NotContains(t, coldText, "tools.mcp_mcp_")
+	require.Contains(t, coldText, "&lt;historical_tool_call")
+	require.Contains(t, coldText, "&lt;/arguments")
+
+	// Verify exact complete route equality between cold history and registered MCP catalog,
+	// including >39-char long names and colliding names ("a.b" vs "a_b").
+	callerToWire := map[string]string{}
+	for wire, caller := range sess.mcpTools {
+		callerToWire[caller] = wire
+	}
+	for _, caller := range []string{"bash", longTool, "a.b", "a_b"} {
+		wire := callerToWire[caller]
+		require.NotEmpty(t, wire, caller)
+		route := "tools." + group + "." + wire
+		require.Contains(t, catalog, route+"(args):", caller)
+		require.Contains(t, coldText, fmt.Sprintf(`<historical_tool_call name=%q`, route), caller)
+	}
+	require.NotEqual(t, callerToWire["a.b"], callerToWire["a_b"])
+	require.Contains(t, coldText, `<historical_tool_call name="retired_tool" id="c5" unavailable="true"><arguments>{"old":true}</arguments></historical_tool_call>`)
+
+	// Native <sub2api_tool_catalog> explicitly excludes native/file_system/self/client paths.
+	for _, forbidden := range []string{"bash", "read_file", "write_file", "edit", "tools.file_system.*", "tools.self.*", "tools.client.*", "run_typescript", "tools." + group + "."} {
+		require.Contains(t, catalog, forbidden)
+	}
+
+	// Egress tools filter drops search_tool_functions and native schemas while keeping messages[0] byte-identical.
+	rawEgress := []byte(`{"model":"m","messages":[{"role":"system","content":"KEEP EXACT\n  bytes  \t untouched"},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"search_tool_functions"}},{"type":"function","function":{"name":"run_typescript"}}],"tool_choice":"auto"}`)
+	beforeMsg0 := gjson.GetBytes(rawEgress, "messages.0").Raw
+	filteredWithTools := filterMistralEgressTools(rawEgress, true)
+	require.Equal(t, beforeMsg0, gjson.GetBytes(filteredWithTools, "messages.0").Raw)
+	keptTools := gjson.GetBytes(filteredWithTools, "tools").Array()
+	require.Len(t, keptTools, 1)
+	require.Equal(t, "run_typescript", keptTools[0].Get("function.name").String())
+
+	filteredNoTools := filterMistralEgressTools(rawEgress, false)
+	require.Equal(t, beforeMsg0, gjson.GetBytes(filteredNoTools, "messages.0").Raw)
+	require.False(t, gjson.GetBytes(filteredNoTools, "tools").Exists())
+	require.False(t, gjson.GetBytes(filteredNoTools, "tool_choice").Exists())
+}
+
+func TestMistralACPStreamingBridge(t *testing.T) {
+	makeSess := func(single bool) *acpSession {
+		return &acpSession{
+			mcpAlias:   "sub2api_aabbccddeeff",
+			mcpTools:   map[string]string{"bash": "bash", "read": "read", "a_b_12345678": "a.b"},
+			singleCall: single,
+		}
+	}
+	collectSSE := func(frames [][]byte) string {
+		var b strings.Builder
+		for _, f := range frames {
+			b.Write(f)
+		}
+		return b.String()
+	}
+
+	t.Run("single call and out-of-order Promise.all preserve metadata and usage", func(t *testing.T) {
+		b := newACPEgressBridge(makeSess(false))
+		var out [][]byte
+		out = append(out, b.feedChunk([]byte(`{"id":"cmpl-9","model":"deepseek-v4","created":1700000123,"choices":[{"index":0,"delta":{"reasoning_content":"plan"}}]}`))...)
+		require.Len(t, out, 1, "thinking relays immediately")
+		require.Contains(t, string(out[0]), `"reasoning_content":"plan"`)
+
+		// Out-of-order indices (1 before 0) and fragmented declared name ("re"+"ad").
+		require.Empty(t, b.feedChunk([]byte(`{"id":"cmpl-9","model":"deepseek-v4","created":1700000123,"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"tc-b","type":"function","function":{"name":"re","arguments":""}}]}}]}`)))
+		require.Empty(t, b.feedChunk([]byte(`{"id":"cmpl-9","model":"deepseek-v4","created":1700000123,"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"ad","arguments":"{\"path\":\"f.txt\"}"}}]}}]}`)))
+		require.Empty(t, b.feedChunk([]byte(`{"id":"cmpl-9","model":"deepseek-v4","created":1700000123,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc-a","type":"function","function":{"name":"a.b","arguments":"{\"z\":2,\"a\":1}"}}]}}]}`)))
+		require.Empty(t, b.feedChunk([]byte(`{"id":"cmpl-9","model":"deepseek-v4","created":1700000123,"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":5}}`)))
+
+		final, bridged := b.finalize(true)
+		require.True(t, bridged)
+		joined := collectSSE(final)
+		require.Contains(t, joined, "data: [DONE]\n\n")
+		lines := strings.Split(strings.TrimSpace(joined), "\n\n")
+		require.Len(t, lines, 3)
+		chunk0 := strings.TrimPrefix(lines[0], "data: ")
+		require.Equal(t, "cmpl-9", gjson.Get(chunk0, "id").String())
+		require.Equal(t, "deepseek-v4", gjson.Get(chunk0, "model").String())
+		require.Equal(t, int64(1700000123), gjson.Get(chunk0, "created").Int())
+		require.Equal(t, "chat.completion.chunk", gjson.Get(chunk0, "object").String())
+		require.Equal(t, "run_typescript", gjson.Get(chunk0, "choices.0.delta.tool_calls.0.function.name").String())
+		code := gjson.Get(gjson.Get(chunk0, "choices.0.delta.tool_calls.0.function.arguments").String(), "code").String()
+		require.Equal(t, `async function main() { return await Promise.all([tools.mcp_sub2api_aabbccddeeff.a_b_12345678({"a":1,"z":2}),tools.mcp_sub2api_aabbccddeeff.read({"path":"f.txt"})]); }`, code)
+		chunk1 := strings.TrimPrefix(lines[1], "data: ")
+		require.Equal(t, "tool_calls", gjson.Get(chunk1, "choices.0.finish_reason").String())
+		require.Equal(t, int64(11), gjson.Get(chunk1, "usage.prompt_tokens").Int())
+	})
+
+	t.Run("mixed text+tool splits once without duplicate text on fallback", func(t *testing.T) {
+		b := newACPEgressBridge(makeSess(false))
+		emitted1 := b.feedChunk([]byte(`{"id":"c1","model":"m","created":10,"choices":[{"index":0,"delta":{"role":"assistant","content":"let me check","tool_calls":[{"index":0,"id":"t1","function":{"name":"re","arguments":""}}]}}]}`))
+		require.Len(t, emitted1, 1)
+		require.Contains(t, string(emitted1[0]), `"let me check"`)
+		require.NotContains(t, string(emitted1[0]), `"tool_calls"`)
+
+		// Completes as undeclared native "read_file" -> immediately flushes held tool-only frame without duplicating text.
+		emitted2 := b.feedChunk([]byte(`{"id":"c1","model":"m","created":10,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"ad_file","arguments":"{}"}}]}}]}`))
+		joined := collectSSE(append(emitted1, emitted2...))
+		require.Equal(t, 1, strings.Count(joined, "let me check"))
+		require.Contains(t, joined, `"name":"re"`)
+		require.Contains(t, joined, `"name":"ad_file"`)
+		final, bridged := b.finalize(true)
+		require.False(t, bridged)
+		require.Equal(t, "data: [DONE]\n\n", collectSSE(final))
+	})
+
+	t.Run("parallel_tool_calls=false, length stop, invalid args, and missing DONE never synthesize", func(t *testing.T) {
+		// singleCall with 2 calls flushes both original calls verbatim.
+		bSingle := newACPEgressBridge(makeSess(true))
+		bSingle.feedChunk([]byte(`{"id":"c2","model":"m","created":10,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}},{"index":1,"id":"b","function":{"name":"read","arguments":"{\"path\":\"x\"}"}}]}}]}`))
+		bSingle.feedChunk([]byte(`{"id":"c2","model":"m","created":10,"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
+		final, bridged := bSingle.finalize(true)
+		require.False(t, bridged)
+		joined := collectSSE(final)
+		require.Contains(t, joined, `"name":"bash"`)
+		require.Contains(t, joined, `"name":"read"`)
+		require.Contains(t, joined, "data: [DONE]\n\n")
+
+		// finish_reason=length must never bridge.
+		bLen := newACPEgressBridge(makeSess(false))
+		bLen.feedChunk([]byte(`{"id":"c3","model":"m","created":10,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":"length"}]}`))
+		finalLen, bridgedLen := bLen.finalize(true)
+		require.False(t, bridgedLen)
+		require.NotContains(t, collectSSE(finalLen), "run_typescript")
+
+		// Complete valid args followed by EOF WITHOUT [DONE] must never synthesize run_typescript or [DONE].
+		bEOF := newACPEgressBridge(makeSess(false))
+		bEOF.feedChunk([]byte(`{"id":"c4","model":"m","created":10,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":"tool_calls"}]}`))
+		finalEOF, bridgedEOF := bEOF.finalize(false)
+		require.False(t, bridgedEOF)
+		joinedEOF := collectSSE(finalEOF)
+		require.Contains(t, joinedEOF, `"name":"bash"`)
+		require.NotContains(t, joinedEOF, "run_typescript")
+		require.NotContains(t, joinedEOF, "[DONE]")
+
+		// Malformed JSON arguments and non-object JSON arguments for a declared caller tool never bridge.
+		for _, tc := range []struct {
+			name string
+			args string
+		}{
+			{"malformed_json", "{bad"},
+			{"non_object_array", `["arr"]`},
+		} {
+			bInvalid := newACPEgressBridge(makeSess(false))
+			payload, err := json.Marshal(map[string]any{
+				"id": "c-bad-" + tc.name, "model": "m", "created": 10,
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"tool_calls": []any{map[string]any{
+							"index":    0,
+							"id":       "bad-1",
+							"function": map[string]string{"name": "bash", "arguments": tc.args},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+			require.NoError(t, err)
+			require.Empty(t, bInvalid.feedChunk(payload))
+			finalInvalid, bridgedInvalid := bInvalid.finalize(true)
+			require.False(t, bridgedInvalid, tc.name)
+			joinedInvalid := collectSSE(finalInvalid)
+			require.NotContains(t, joinedInvalid, "run_typescript", tc.name)
+			require.Contains(t, joinedInvalid, `"name":"bash"`, tc.name)
+			require.Contains(t, joinedInvalid, "data: [DONE]\n\n", tc.name)
+		}
+
+		// Reserved run_typescript passes through immediately.
+		bNative := newACPEgressBridge(makeSess(false))
+		nativeOut := bNative.feedChunk([]byte(`{"id":"c5","model":"m","created":10,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run_typescript","arguments":"{\"code\":\"async function main() {}\"}"}}]}}]}`))
+		require.Len(t, nativeOut, 1)
+		require.Contains(t, string(nativeOut[0]), `"run_typescript"`)
+	})
+
+	t.Run("end-to-end serveChat bridges single call, streams array thinking immediately, and fails on missing DONE", func(t *testing.T) {
+		tmp := t.TempDir()
+		egressOut := filepath.Join(tmp, "egress.sse")
+		egressFirst := filepath.Join(tmp, "egress.first")
+		arrayRelease := make(chan struct{})
+		releaseArray := sync.OnceFunc(func() { close(arrayRelease) })
+		t.Cleanup(releaseArray)
+		mode := "bridge"
+		var sawUpstreamBody []byte
+		var upstreamMu sync.Mutex
+		svc, _ := newACPGateway(t, func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			upstreamMu.Lock()
+			sawUpstreamBody = raw
+			upstreamMu.Unlock()
+			switch mode {
+			case "bridge":
+				pr, pw := io.Pipe()
+				go func() {
+					defer pw.Close()
+					// Array-valued thinking chunk should relay before upstream finishes.
+					_, _ = io.WriteString(pw, "data: {\"id\":\"cmpl-live\",\"model\":\"mistral-small-2603\",\"created\":1700000500,\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"step1\"}]}]}}]}\n\n")
+					<-arrayRelease
+					_, _ = io.WriteString(pw, "data: {\"id\":\"cmpl-live\",\"model\":\"mistral-small-2603\",\"created\":1700000500,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc-live\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n")
+					_, _ = io.WriteString(pw, "data: [DONE]\n\n")
+				}()
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req-bridge"}}, Body: pr}, nil
+			default:
+				// Complete args but missing [DONE] marker -> must fail with errACPUpstreamTruncated.
+				body := "data: {\"id\":\"cmpl-cut\",\"model\":\"mistral-small-2603\",\"created\":1700000501,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc-cut\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n"
+				return mistralTSSE(http.StatusOK, body), nil
+			}
+		}, "SUB2API_FAKE_EGRESS_OUT="+acpShellQuote(egressOut), "SUB2API_FAKE_EGRESS_FIRST="+acpShellQuote(egressFirst))
+
+		payload := `{"model":"mistral-small-latest","stream":false,"tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"egress-custom"}]}`
+		type sendRes struct {
+			status int
+			result *OpenAIForwardResult
+			err    error
+		}
+		doneCh := make(chan sendRes, 1)
+		go func() {
+			st, _, res, sendErr := acpSend(t.Context(), svc, mistralSvcTarget, payload)
+			doneCh <- sendRes{status: st, result: res, err: sendErr}
+		}()
+		// Prove array thinking chunk reached vibe-acp BEFORE upstream released tool calls / completion.
+		require.Eventually(t, func() bool {
+			raw, err := os.ReadFile(egressFirst)
+			return err == nil && strings.Contains(string(raw), "step1")
+		}, 10*time.Second, 10*time.Millisecond)
+		releaseArray()
+		res1 := recvACP(t, doneCh, "bridged serveChat turn")
+		require.NoError(t, res1.err)
+		require.Equal(t, http.StatusOK, res1.status)
+		require.NotNil(t, res1.result)
+		require.Equal(t, OpenAIUsage{InputTokens: 19, OutputTokens: 8, CacheReadInputTokens: 3}, res1.result.Usage)
+		upstreamMu.Lock()
+		require.Equal(t, `"VIBE_SYSTEM_KEEP"`, gjson.GetBytes(sawUpstreamBody, "messages.0.content").Raw)
+		require.Len(t, gjson.GetBytes(sawUpstreamBody, "tools").Array(), 1)
+		require.Equal(t, "run_typescript", gjson.GetBytes(sawUpstreamBody, "tools.0.function.name").String())
+		upstreamMu.Unlock()
+		delivered, err := os.ReadFile(egressOut)
+		require.NoError(t, err)
+		require.Contains(t, string(delivered), "step1")
+		require.Contains(t, string(delivered), `"name":"run_typescript"`)
+		require.Contains(t, string(delivered), "async function main() { return await tools.mcp_sub2api_")
+		require.Contains(t, string(delivered), "data: [DONE]\n\n")
+
+		require.NoError(t, os.Remove(egressOut))
+		mode = "truncated"
+		_, _, truncResult, err := acpSend(t.Context(), svc, mistralSvcTarget, payload)
+		require.ErrorIs(t, err, errACPUpstreamTruncated)
+		require.NotNil(t, truncResult)
+		require.Equal(t, OpenAIUsage{InputTokens: 9, OutputTokens: 4}, truncResult.Usage)
+		require.Eventually(t, func() bool {
+			deliveredCut, readErr := os.ReadFile(egressOut)
+			if readErr != nil {
+				return false
+			}
+			require.NotContains(t, string(deliveredCut), "run_typescript")
+			require.NotContains(t, string(deliveredCut), "[DONE]")
+			return true
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+}
+
+func TestMistralACPCorrectiveHints(t *testing.T) {
+	sess := &acpSession{
+		mcpAlias: "sub2api_112233445566",
+		mcpTools: map[string]string{"bash": "bash", "read": "read"},
+	}
+	step := &acpStep{}
+	var mu sync.Mutex
+
+	// 1. All 3 structured error classes (string & array content, with Calls, in order: suffix), leaving messages[0] byte-identical.
+	body := []byte(`{
+		"messages":[
+			{"role":"system","content":"IMMUTABLE  SYSTEM  \t  PROMPT"},
+			{"role":"assistant","tool_calls":[
+				{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}},
+				{"id":"c2","type":"function","function":{"name":"run_typescript","arguments":"{\"code\":\"async function main() { return await tools.file_system.bash({}); }\"}"}},
+				{"id":"c3","type":"function","function":{"name":"run_typescript","arguments":"{\"code\":\"async function main() { return await tools.client.bash({}); }\"}"}},
+				{"id":"c4","type":"function","function":{"name":"run_typescript","arguments":"{\"code\":\"async function main() { return await tools.self.read({}); }\"}"}}
+			]},
+			{"role":"tool","tool_call_id":"c1","name":"bash","content":"{\"result\":{\"type\":\"error\",\"error\":{\"name\":\"tool_denied\",\"message\":\"denied\"}}}"},
+			{"role":"tool","tool_call_id":"c2","name":"run_typescript","content":"run_typescript failed: {\"name\":\"ToolError\",\"code\":\"tool_denied\",\"tool\":\"tools.file_system.bash\"}\n\nCalls, in order:\ntools.file_system.bash 1: failed"},
+			{"role":"tool","tool_call_id":"c3","name":"run_typescript","content":[{"type":"text","text":"run_typescript failed: {\"name\":\"TypeError\",\"message\":\"Cannot read properties of undefined\"}"}]},
+			{"role":"tool","tool_call_id":"c4","name":"run_typescript","content":"run_typescript failed: {\"name\":\"ToolError\",\"code\":\"permission_denied\",\"tool\":\"tools.self.read\"}"}
+		]
+	}`)
+	beforeSys := gjson.GetBytes(body, "messages.0").Raw
+	out, count := applyEgressCorrectiveHints(body, sess, step, &mu)
+	require.Equal(t, 4, count)
+	require.Equal(t, 4, step.correctiveHints)
+	require.Equal(t, beforeSys, gjson.GetBytes(out, "messages.0").Raw)
+	for idx := 2; idx <= 5; idx++ {
+		if idx == 4 {
+			arr := gjson.GetBytes(out, fmt.Sprintf("messages.%d.content", idx)).Array()
+			require.Len(t, arr, 2)
+			require.Contains(t, arr[1].Get("text").String(), "tools.mcp_sub2api_112233445566.<tool_name>(args)")
+		} else {
+			require.Contains(t, gjson.GetBytes(out, fmt.Sprintf("messages.%d.content", idx)).String(), "tools.mcp_sub2api_112233445566.<tool_name>(args)")
+		}
+	}
+
+	// Dedup: repeating the same trailing tool_call_ids must not append again.
+	outAgain, countAgain := applyEgressCorrectiveHints(body, sess, step, &mu)
+	require.Zero(t, countAgain)
+	require.Equal(t, string(body), string(outAgain))
+	require.Equal(t, 4, step.correctiveHints)
+
+	// 2. Negative cases: zero false triggers on ordinary caller output, mcp_sub2api ToolError, non-client TypeError, mismatched name/ID, or non-trailing history.
+	negativeCases := []struct {
+		name string
+		body string
+	}{
+		{"plain text with keywords", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n1","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"n1","name":"bash","content":"normal output: tool_denied InvalidToolCall TypeError"}]}`},
+		{"success envelope with error words", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n2","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"n2","name":"bash","content":"{\"result\":{\"type\":\"success\",\"value\":\"tool_denied\"}}"}]}`},
+		{"mcp_sub2api tool denied", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n3","function":{"name":"run_typescript","arguments":"{\"code\":\"tools.mcp_sub2api_112233445566.bash({})\"}"}}]},{"role":"tool","tool_call_id":"n3","name":"run_typescript","content":"run_typescript failed: {\"name\":\"ToolError\",\"code\":\"tool_denied\",\"tool\":\"tools.mcp_sub2api_112233445566.bash\"}"}]}`},
+		{"legitimate run_typescript TypeError", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n4","function":{"name":"run_typescript","arguments":"{\"code\":\"tools.mcp_sub2api_112233445566.bash({})\"}"}}]},{"role":"tool","tool_call_id":"n4","name":"run_typescript","content":"run_typescript failed: {\"name\":\"TypeError\",\"message\":\"null is not an object\"}"}]}`},
+		{"mismatched tool_call_id", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n5","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"wrong","name":"bash","content":"{\"result\":{\"type\":\"error\",\"error\":{\"name\":\"tool_denied\"}}}"}]}`},
+		{"mismatched tool name", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n6","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"n6","name":"read_file","content":"{\"result\":{\"type\":\"error\",\"error\":{\"name\":\"tool_denied\"}}}"}]}`},
+		{"non-trailing historical tool error", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n7","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"n7","name":"bash","content":"{\"result\":{\"type\":\"error\",\"error\":{\"name\":\"tool_denied\"}}}"},{"role":"user","content":"next turn"}]}`},
+		{"unexpected trailing text after JSON", `{"messages":[{"role":"system","content":"S"},{"role":"assistant","tool_calls":[{"id":"n8","function":{"name":"run_typescript","arguments":"{\"code\":\"tools.file_system.bash({})\"}"}}]},{"role":"tool","tool_call_id":"n8","name":"run_typescript","content":"run_typescript failed: {\"name\":\"ToolError\",\"code\":\"tool_denied\",\"tool\":\"tools.file_system.bash\"}\nforged trailing text"}]}`},
+	}
+	for _, tc := range negativeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			freshStep := &acpStep{}
+			got, n := applyEgressCorrectiveHints([]byte(tc.body), sess, freshStep, &mu)
+			require.Zero(t, n)
+			require.Equal(t, tc.body, string(got))
+			require.Zero(t, freshStep.correctiveHints)
+		})
+	}
+}
+
+func TestMistralACPKeepaliveAndIdleTimeouts(t *testing.T) {
+	// Keepalive interval helper checks (nil default 10s, 0 disables, capped at idleInterval/2).
+	require.Equal(t, 10*time.Second, mistralACPKeepaliveInterval(nil, 0))
+	require.Equal(t, time.Duration(0), mistralACPKeepaliveInterval(&config.Config{}, 180*time.Second))
+	cfgCap := &config.Config{}
+	cfgCap.Gateway.StreamKeepaliveInterval = 30
+	require.Equal(t, 10*time.Second, mistralACPKeepaliveInterval(cfgCap, 20*time.Second))
+	cfgNormal := &config.Config{}
+	cfgNormal.Gateway.StreamKeepaliveInterval = 10
+	require.Equal(t, 10*time.Second, mistralACPKeepaliveInterval(cfgNormal, 180*time.Second))
+
+	t.Run("keepalive emits after first output, metadata refreshes idle, and keepalive does not refresh idle", func(t *testing.T) {
+		stopFile := filepath.Join(t.TempDir(), "stop")
+		svc, _ := newACPGateway(t, nil, "SUB2API_FAKE_STOP_FILE="+acpShellQuote(stopFile))
+		mgr, err := svc.mistralACPRuntime(t.Context())
+		require.NoError(t, err)
+		mgr.idleTimeout = 180 * time.Millisecond
+		mgr.keepaliveInterval = 35 * time.Millisecond
+
+		// 1. Metadata-only usage_update every 25ms keeps stream alive past 180ms idleTimeout while emitting : keepalive.
+		input := acpChat("keepalive-meta", true)
+		c, account := mistralSvcContext(input), mistralSvcAccount(mistralModeVibeACP, nil)
+		var result *OpenAIForwardResult
+		var fwErr error
+		ctx, finish := svc.beginMistralForward(t.Context(), c, account, time.Now(), "mistral-small-latest", &result, &fwErr)
+		resp, err := svc.sendMistralCCUpstreamRequest(ctx, c, account, mistralSvcTarget, []byte(input), true, "account-key", "", nil)
+		require.NoError(t, err)
+
+		var lines []string
+		doneRead := make(chan error, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			for sc.Scan() {
+				lines = append(lines, sc.Text())
+			}
+			doneRead <- sc.Err()
+		}()
+		time.Sleep(300 * time.Millisecond)
+		require.NoError(t, os.WriteFile(stopFile, []byte("done"), 0600))
+		require.NoError(t, recvACP(t, doneRead, "keepalive stream read"))
+		require.NoError(t, resp.Body.Close())
+		finish()
+
+		var nonEmpty []string
+		keepalives := 0
+		for _, line := range lines {
+			if line == "" {
+				continue
+			}
+			nonEmpty = append(nonEmpty, line)
+			if line == ": keepalive" {
+				keepalives++
+			}
+		}
+		require.NotEmpty(t, nonEmpty)
+		require.True(t, strings.HasPrefix(nonEmpty[0], "data: "), "first frame must be semantic data, never keepalive")
+		require.GreaterOrEqual(t, keepalives, 1, "expected serialized keepalive comments after first output")
+		require.Equal(t, "data: [DONE]", nonEmpty[len(nonEmpty)-1])
+
+		// 2. When real activity stops after first output, keepalives alone must NOT prevent errACPIdleTimeout.
+		stallInput := acpChat("keepalive-stall", true)
+		c2 := mistralSvcContext(stallInput)
+		var res2 *OpenAIForwardResult
+		var fwErr2 error
+		ctx2, finish2 := svc.beginMistralForward(t.Context(), c2, account, time.Now(), "mistral-small-latest", &res2, &fwErr2)
+		resp2, err := svc.sendMistralCCUpstreamRequest(ctx2, c2, account, mistralSvcTarget, []byte(stallInput), true, "account-key", "", nil)
+		require.NoError(t, err)
+		_, readErr := io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		finish2()
+		require.ErrorIs(t, readErr, errACPIdleTimeout)
+
+		// 3. When a reader pauses so a later semantic chunk blocks in pw.Write, the independent
+		// idle watchdog still expires and aborts the blocked write with errACPIdleTimeout BEFORE
+		// the reader resumes (zero deadlock, no generic errMistralStreamInterrupted).
+		blockInput := acpChat("emit-block-idle", true)
+		c3 := mistralSvcContext(blockInput)
+		var res3 *OpenAIForwardResult
+		var fwErr3 error
+		ctx3, finish3 := svc.beginMistralForward(t.Context(), c3, account, time.Now(), "mistral-small-latest", &res3, &fwErr3)
+		resp3, err := svc.sendMistralCCUpstreamRequest(ctx3, c3, account, mistralSvcTarget, []byte(blockInput), true, "account-key", "", nil)
+		require.NoError(t, err)
+		acpBody3, ok := resp3.Body.(*mistralACPBody)
+		require.True(t, ok)
+		reader3 := bufio.NewReader(resp3.Body)
+		firstLine3, err := reader3.ReadString('\n')
+		require.NoError(t, err)
+		require.Contains(t, firstLine3, "first")
+		// Wait for produce to finish while the reader stays paused, proving the watchdog
+		// aborted the blocked pw.Write before any further read occurred.
+		select {
+		case <-acpBody3.done:
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "idle watchdog did not abort blocked emit before reader resumed")
+		}
+		rest3, readErr3 := io.ReadAll(reader3)
+		_ = resp3.Body.Close()
+		finish3()
+		require.ErrorIs(t, readErr3, errACPIdleTimeout)
+		require.NotErrorIs(t, readErr3, errMistralStreamInterrupted)
+		require.NotContains(t, string(rest3), "second-blocked")
+		require.NotContains(t, string(rest3), "[DONE]")
+	})
+
+	t.Run("pre-output, withheld, physical body read, and cold setup idle timeouts plus zero disable", func(t *testing.T) {
+		// Pre-output (streaming & non-streaming) and withheld required-tool stalls hit errACPIdleTimeout.
+		svc, _ := newACPGateway(t, func(r *http.Request) (*http.Response, error) {
+			pr, pw := io.Pipe()
+			go func() {
+				defer pw.Close()
+				_, _ = io.WriteString(pw, "data: {\"id\":\"cmpl-slow\",\"model\":\"mistral-small-2603\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+				<-r.Context().Done()
+			}()
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: pr}, nil
+		})
+		mgr, err := svc.mistralACPRuntime(t.Context())
+		require.NoError(t, err)
+		mgr.idleTimeout = 150 * time.Millisecond
+		mgr.keepaliveInterval = 30 * time.Millisecond
+
+		_, _, _, err = acpSend(t.Context(), svc, mistralSvcTarget, acpChat("hold", false))
+		require.ErrorIs(t, err, errACPIdleTimeout)
+
+		_, _, _, err = acpSend(t.Context(), svc, mistralSvcTarget, acpChat("hold", true))
+		require.ErrorIs(t, err, errACPIdleTimeout)
+
+		withheldReq := `{"model":"mistral-small-latest","stream":true,"tool_choice":"required","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"withheld-stall"}]}`
+		_, _, _, err = acpSend(t.Context(), svc, mistralSvcTarget, withheldReq)
+		require.ErrorIs(t, err, errACPIdleTimeout)
+
+		// Per-attempt physical body read idle timeout hits errACPUpstreamIdleTimeout.
+		_, _, _, err = acpSend(t.Context(), svc, mistralSvcTarget, acpChat("slow-body", false))
+		require.ErrorIs(t, err, errACPUpstreamIdleTimeout)
+
+		// Non-200 paced chunked error body refreshes per-attempt idle timer across >1x idleTimeout
+		// without false errACPUpstreamIdleTimeout, while a stalled non-200 body fails with
+		// errACPUpstreamIdleTimeout and preserves the observed HTTP status.
+		var errBodyMode atomic.Int32 // 0=paced, 1=stalled
+		non200Svc, _ := newACPGateway(t, func(r *http.Request) (*http.Response, error) {
+			pr, pw := io.Pipe()
+			mode := errBodyMode.Load()
+			go func() {
+				defer pw.Close()
+				if mode == 0 {
+					parts := []string{`{"code":1300,`, `"message":`, `"paced `, `upstream `, `error"}`}
+					for _, part := range parts {
+						time.Sleep(60 * time.Millisecond)
+						if _, werr := io.WriteString(pw, part); werr != nil {
+							return
+						}
+					}
+					return
+				}
+				_, _ = io.WriteString(pw, `{"code":1300,"message":"stalled `)
+				<-r.Context().Done()
+			}()
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req-non200"}},
+				Body:       pr,
+			}, nil
+		})
+		non200Mgr, err := non200Svc.mistralACPRuntime(t.Context())
+		require.NoError(t, err)
+		non200Mgr.idleTimeout = 150 * time.Millisecond
+
+		errBodyMode.Store(0) // 5 x 60ms = 300ms > 150ms total, each gap 60ms < 150ms
+		status429, raw429, _, err := acpSend(t.Context(), non200Svc, mistralSvcTarget, acpChat("paced-429", false))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusTooManyRequests, status429)
+		require.Equal(t, int64(1300), gjson.GetBytes(raw429, "error.code").Int())
+
+		errBodyMode.Store(1)
+		parsedStall, err := parseMistralChatRequest([]byte(acpChat("stalled-429", false)))
+		require.NoError(t, err)
+		account := mistralSvcAccount(mistralModeVibeACP, nil)
+		turnStall, err := non200Svc.buildMistralACPTurn(t.Context(), account, parsedStall, 64)
+		require.NoError(t, err)
+		turnStall.targetURL, turnStall.apiKey, turnStall.configHash = mistralSvcTarget, "account-key", mistralACPConfigHash(turnStall)
+		stallRes, stallErr := non200Mgr.runTurn(t.Context(), &turnStall, func(context.Context, string, string, []acpToolCall) error { return nil })
+		require.ErrorIs(t, stallErr, errACPUpstreamIdleTimeout)
+		require.Len(t, stallRes.attempts, 1)
+		require.Equal(t, http.StatusTooManyRequests, stallRes.attempts[0].statusCode)
+		require.NotNil(t, stallRes.attempts[0].classified)
+		require.Equal(t, http.StatusTooManyRequests, stallRes.attempts[0].classified.httpStatus)
+
+		// Cold setup timeout on session/new hits errACPIdleTimeout & context.DeadlineExceeded while caller ctx active.
+		hangSvc, _ := newACPGateway(t, nil, "SUB2API_FAKE_HANG_SESSION_NEW=1")
+		hangMgr, err := hangSvc.mistralACPRuntime(t.Context())
+		require.NoError(t, err)
+		hangMgr.idleTimeout = 150 * time.Millisecond
+		_, _, _, err = acpSend(t.Context(), hangSvc, mistralSvcTarget, acpChat("shapes", false))
+		require.ErrorIs(t, err, errACPIdleTimeout)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, t.Context().Err())
+
+		// Zero idleTimeout and zero keepaliveInterval cleanly disable both without spurious timeouts or comments.
+		stopZero := filepath.Join(t.TempDir(), "stop-zero")
+		zeroSvc, _ := newACPGateway(t, nil, "SUB2API_FAKE_STOP_FILE="+acpShellQuote(stopZero))
+		zeroMgr, err := zeroSvc.mistralACPRuntime(t.Context())
+		require.NoError(t, err)
+		require.Zero(t, zeroMgr.idleTimeout)
+		require.Zero(t, zeroMgr.keepaliveInterval)
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			_ = os.WriteFile(stopZero, []byte("done"), 0600)
+		}()
+		status, raw, _, err := acpSend(t.Context(), zeroSvc, mistralSvcTarget, acpChat("keepalive-meta", true))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, status)
+		require.NotContains(t, string(raw), ": keepalive")
+		require.Contains(t, string(raw), "data: [DONE]")
+	})
+}
+
+func TestMistralACPDiagnosticsPipePrecedenceAndLogs(t *testing.T) {
+	// 1. acpRPCError.Error includes redacted message context when present and redacts secrets.
+	emptyRPC := (&acpRPCError{Code: -32603}).Error()
+	require.Contains(t, emptyRPC, "-32603")
+	withMsgRPC := (&acpRPCError{Code: -32603, Message: "detail with Bearer topsecret123456"}).Error()
+	require.Contains(t, withMsgRPC, "-32603")
+	require.Greater(t, len(withMsgRPC), len(emptyRPC))
+	require.NotContains(t, withMsgRPC, "topsecret123456")
+
+	// 2. mistralSafeTurnError preserves wrapped chains via Unwrap() while redacting credentials.
+	account := mistralSvcAccount(mistralModeVibeACP, nil)
+	joined := errors.Join(fmt.Errorf("failed using sk-mistral-secret: %w", context.Canceled), errACPDrainTimeout)
+	safeJoined := mistralSafeTurnError(account, joined)
+	require.NotContains(t, safeJoined.Error(), "sk-mistral-secret")
+	require.ErrorIs(t, safeJoined, context.Canceled)
+	require.ErrorIs(t, safeJoined, errACPDrainTimeout)
+
+	// 3. Distinct worker close causes: malformed JSON, invalid RPC ID, scanner ErrTooLong, stdin write failure, and exit code.
+	for _, tc := range []struct {
+		prompt string
+		check  func(t *testing.T, err error)
+	}{
+		{"bad-json", func(t *testing.T, err error) {
+			var syntaxErr *json.SyntaxError
+			require.ErrorAs(t, err, &syntaxErr)
+		}},
+		{"bad-rpc-id", func(t *testing.T, err error) {
+			require.ErrorIs(t, err, errACPInvalidRPCID)
+			var typeErr *json.UnmarshalTypeError
+			require.ErrorAs(t, err, &typeErr)
+		}},
+		{"oversize-line", func(t *testing.T, err error) {
+			require.ErrorIs(t, err, bufio.ErrTooLong)
+		}},
+	} {
+		t.Run(tc.prompt, func(t *testing.T) {
+			svc, _ := newACPGateway(t, nil)
+			_, _, _, err := acpSend(t.Context(), svc, mistralSvcTarget, acpChat(tc.prompt, false))
+			require.Error(t, err)
+			tc.check(t, err)
+		})
+	}
+
+	t.Run("stdin write failure in production launchWorker writer preserves underlying OS write error", func(t *testing.T) {
+		closedMarker := filepath.Join(t.TempDir(), "stdin-closed")
+		svc, _ := newACPGateway(t, nil,
+			"SUB2API_FAKE_CLOSE_STDIN_ON_NEW=1",
+			"SUB2API_FAKE_STDIN_CLOSED="+acpShellQuote(closedMarker),
+		)
+		mgr, err := svc.mistralACPRuntime(t.Context())
+		require.NoError(t, err)
+		mgr.mu.Lock()
+		require.Len(t, mgr.workers, 1)
+		worker := mgr.workers[0]
+		mgr.mu.Unlock()
+
+		// Trigger session/new so the real fake agent closes its stdin while staying alive (stdout stays open).
+		_, call := worker.rpc(mgr)
+		newCtx, cancelNew := context.WithCancel(t.Context())
+		defer cancelNew()
+		go func() {
+			_ = call(newCtx, "session/new", map[string]any{"cwd": filepath.Join(worker.home, "cwd"), "mcpServers": []any{}}, nil)
+		}()
+		require.Eventually(t, func() bool {
+			_, statErr := os.Stat(closedMarker)
+			return statErr == nil
+		}, 10*time.Second, 10*time.Millisecond)
+		cancelNew()
+
+		// Now issue a real RPC write through launchWorker's production stdin writer goroutine -> hits real EPIPE.
+		writeErr := call(t.Context(), "session/close", map[string]any{"sessionId": "s-broken"}, nil)
+		require.Error(t, writeErr)
+		require.ErrorIs(t, writeErr, syscall.EPIPE)
+		require.ErrorIs(t, worker.closeCause(mgr), syscall.EPIPE)
+	})
+
+	t.Run("unexpected process exit preserves ExitCode, stderr tail, and structured log fields", func(t *testing.T) {
+		sink := captureACPLogs(t)
+		svc, _ := newACPGateway(t, nil, "SUB2API_FAKE_EXIT_CODE=7", "SUB2API_FAKE_EXIT_STDERR="+acpShellQuote("fatal crash tail with Bearer secret999"))
+		_, _, _, err := acpSend(t.Context(), svc, mistralSvcTarget, acpChat("crash", false))
+		require.Error(t, err)
+		require.ErrorIs(t, err, errACPWorkerStopped)
+		var exited interface{ ExitCode() int }
+		require.ErrorAs(t, err, &exited)
+		require.Equal(t, 7, exited.ExitCode())
+
+		require.Eventually(t, func() bool {
+			for _, ev := range sink.snapshot() {
+				if _, hasWorker := ev.Fields["worker_id"]; !hasWorker {
+					continue
+				}
+				if _, hasExitCode := ev.Fields["exit_code"]; !hasExitCode {
+					continue
+				}
+				require.Equal(t, "warn", ev.Level)
+				require.EqualValues(t, 7, ev.Fields["exit_code"])
+				require.NotEmpty(t, ev.Fields["worker_id"])
+				require.NotEmpty(t, ev.Fields["exit_error"])
+				require.EqualValues(t, 41, ev.Fields["account_id"])
+				require.NotEmpty(t, ev.Fields["response_id"])
+				stderrVal, _ := ev.Fields["stderr"].(string)
+				require.NotEmpty(t, stderrVal)
+				require.NotContains(t, stderrVal, "secret999")
+				return true
+			}
+			return false
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("non-200 egress body-read error preserves both HTTP status and read error", func(t *testing.T) {
+		bodyBoom := errors.New("socket reset mid error body")
+		svc, _ := newACPGateway(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req-502"}},
+				Body:       io.NopCloser(io.MultiReader(strings.NewReader(`{"message":"partial bad gw"}`), acpIOFunc(func([]byte) (int, error) { return 0, bodyBoom }))),
+			}, nil
+		})
+		mgr, err := svc.mistralACPRuntime(t.Context())
+		require.NoError(t, err)
+		parsed, err := parseMistralChatRequest([]byte(acpChat("egress-502", false)))
+		require.NoError(t, err)
+		turn, err := svc.buildMistralACPTurn(t.Context(), account, parsed, 64)
+		require.NoError(t, err)
+		turn.targetURL, turn.apiKey, turn.configHash = mistralSvcTarget, "account-key", mistralACPConfigHash(turn)
+		res, turnErr := mgr.runTurn(t.Context(), &turn, func(context.Context, string, string, []acpToolCall) error { return nil })
+		require.Error(t, turnErr)
+		require.ErrorIs(t, turnErr, bodyBoom)
+		require.Len(t, res.attempts, 1)
+		require.Equal(t, http.StatusBadGateway, res.attempts[0].statusCode)
+		require.NotNil(t, res.attempts[0].classified)
+		require.Equal(t, http.StatusBadGateway, res.attempts[0].classified.httpStatus)
+	})
+
+	t.Run("pipe-close precedence under blocked reads wins over generic interrupted error", func(t *testing.T) {
+		releaseFile := filepath.Join(t.TempDir(), "release-overflow")
+		svc, _ := newACPGateway(t, nil, "SUB2API_FAKE_RELEASE_OVERFLOW="+acpShellQuote(releaseFile))
+		input := acpChat("overflow-blocked", true)
+		c := mistralSvcContext(input)
+		var res *OpenAIForwardResult
+		var fwErr error
+		ctx, finish := svc.beginMistralForward(t.Context(), c, account, time.Now(), "mistral-small-latest", &res, &fwErr)
+		resp, err := svc.sendMistralCCUpstreamRequest(ctx, c, account, mistralSvcTarget, []byte(input), true, "account-key", "", nil)
+		require.NoError(t, err)
+		reader := bufio.NewReader(resp.Body)
+		first, err := reader.ReadString('\n')
+		require.NoError(t, err)
+		require.Contains(t, first, "first")
+		// Pause reading while triggering >8 MiB queue overflow in the runtime.
+		require.NoError(t, os.WriteFile(releaseFile, []byte("go"), 0600))
+		time.Sleep(150 * time.Millisecond)
+		_, readErr := io.ReadAll(reader)
+		_ = resp.Body.Close()
+		finish()
+		require.ErrorIs(t, readErr, errACPSessionBufferOverflow)
+		require.NotErrorIs(t, readErr, errMistralStreamInterrupted)
+
+		// Manager shutdown during blocked read delivers errACPManagerStopped, not errMistralStreamInterrupted.
+		svc2, _ := newACPGateway(t, nil)
+		input2 := acpChat("keepalive-stall", true)
+		c2 := mistralSvcContext(input2)
+		var res2 *OpenAIForwardResult
+		var fwErr2 error
+		ctx2, finish2 := svc2.beginMistralForward(t.Context(), c2, account, time.Now(), "mistral-small-latest", &res2, &fwErr2)
+		resp2, err := svc2.sendMistralCCUpstreamRequest(ctx2, c2, account, mistralSvcTarget, []byte(input2), true, "account-key", "", nil)
+		require.NoError(t, err)
+		reader2 := bufio.NewReader(resp2.Body)
+		_, err = reader2.ReadString('\n')
+		require.NoError(t, err)
+		go svc2.closeMistralRuntime()
+		_, readErr2 := io.ReadAll(reader2)
+		_ = resp2.Body.Close()
+		finish2()
+		require.ErrorIs(t, readErr2, errACPManagerStopped)
+	})
+
+	t.Run("turn logs carry response_id and counters and downgrade caller cancel to debug", func(t *testing.T) {
+		sink := captureACPLogs(t)
+		svc, root := newACPGateway(t, func(*http.Request) (*http.Response, error) {
+			return mistralTSSE(http.StatusOK, mistralTStream), nil
+		})
+		status, _, _, err := acpSend(t.Context(), svc, mistralSvcTarget, acpChat("hello", false))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, status)
+
+		var sawCompleted bool
+		for _, ev := range sink.snapshot() {
+			if _, ok := ev.Fields["finish_reason"]; !ok {
+				continue
+			}
+			if _, ok := ev.Fields["bridge_activations"]; !ok {
+				continue
+			}
+			sawCompleted = true
+			require.Equal(t, "debug", ev.Level)
+			require.EqualValues(t, 41, ev.Fields["account_id"])
+			require.NotEmpty(t, ev.Fields["response_id"])
+			require.Equal(t, "req-1", ev.Fields["request_id"])
+			require.Contains(t, ev.Fields, "corrective_hints")
+		}
+		require.True(t, sawCompleted)
+
+		// Caller cancel logs at debug, not warn.
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, _, _, callErr := acpSend(cancelCtx, svc, mistralSvcTarget, acpChat("hold", false))
+			done <- callErr
+		}()
+		require.Eventually(t, func() bool {
+			data, _ := os.ReadFile(filepath.Join(root, "wire"))
+			return strings.Count(string(data), "\nsession/prompt\n") >= 2
+		}, 10*time.Second, 10*time.Millisecond)
+		cancel()
+		require.ErrorIs(t, recvACP(t, done, "caller cancel"), context.Canceled)
+		var sawCancelDebug, sawCancelWarn bool
+		for _, ev := range sink.snapshot() {
+			if _, hasErr := ev.Fields["error"]; !hasErr {
+				continue
+			}
+			if _, hasBridge := ev.Fields["bridge_activations"]; !hasBridge {
+				continue
+			}
+			require.NotEmpty(t, ev.Fields["response_id"])
+			require.Contains(t, ev.Fields, "corrective_hints")
+			if ev.Level == "debug" {
+				sawCancelDebug = true
+			} else if ev.Level == "warn" {
+				sawCancelWarn = true
+			}
+		}
+		require.True(t, sawCancelDebug, "caller context.Canceled must log at debug")
+		require.False(t, sawCancelWarn, "caller context.Canceled must not log at warn")
+	})
+
+	t.Run("unsolicited cancelled stopReason fails active caller including frozen-batch ordering", func(t *testing.T) {
+		svc, _ := newACPGateway(t, nil)
+		_, raw, _, err := acpSend(t.Context(), svc, mistralSvcTarget, acpChat("unsolicited-cancel", false))
+		require.ErrorIs(t, err, errACPPromptCancelled)
+		require.Empty(t, raw)
+
+		// Deterministic frozen-batch ordering check: when prompt closes with stopReason:"cancelled"
+		// alongside a frozen batch while caller ctx is active, runTurn MUST fail with errACPPromptCancelled.
+		mCtx, mCancel := context.WithCancel(t.Context())
+		defer mCancel()
+		m := &mistralACPManager{ctx: mCtx, closingCtx: mCtx, availCh: make(chan struct{}), closedDone: make(chan struct{})}
+		wCtx, wCancel := context.WithCancel(mCtx)
+		defer wCancel()
+		sess := &acpSession{
+			accountID:  account.ID,
+			configHash: "cfg-cancel",
+			prefixHash: "pref-1",
+			id:         "s-cancel",
+			promptSent: true,
+			notify:     make(chan struct{}, 1),
+			abortCh:    make(chan struct{}),
+			prompt:     acpRPCResult{done: make(chan struct{})},
+		}
+		pending := &acpPendingCall{
+			call:  acpToolCall{id: "Ab12Cd34E", name: "lookup", arguments: json.RawMessage(`{"q":1}`)},
+			reply: make(chan json.RawMessage, 1),
+		}
+		sess.frozenBatch = []*acpPendingCall{pending}
+		w := &acpWorker{
+			ctx:     wCtx,
+			cancel:  wCancel,
+			stdin:   &acpNopWriteCloser{},
+			state:   acpWorkerParked,
+			session: sess,
+			write:   make(chan acpWrite, 8),
+			pending: map[uint64]*acpRPCResult{},
+			done:    make(chan struct{}),
+		}
+		close(w.done)
+		m.workers = []*acpWorker{w}
+		m.wg.Add(1)
+		turn := &acpTurn{
+			account:       account,
+			configHash:    "cfg-cancel",
+			prefixHash:    "pref-2",
+			resumePrefix:  "pref-1",
+			resumeCalls:   []acpToolCall{pending.call},
+			resumeResults: map[string]json.RawMessage{"Ab12Cd34E": json.RawMessage(`"42"`)},
+		}
+		// Pre-populate a second batch call AND close prompt with unsolicited stopReason:"cancelled".
+		sess.pendingBatch = []*acpPendingCall{{call: acpToolCall{id: "Zz99Yy88X", name: "lookup", arguments: json.RawMessage(`{"q":2}`)}, reply: make(chan json.RawMessage, 1)}}
+		sess.prompt.reply = acpRPC{JSONRPC: "2.0", Result: json.RawMessage(`{"stopReason":"cancelled"}`)}
+		close(sess.prompt.done)
+		go func() {
+			for frame := range w.write {
+				if frame.ack != nil {
+					frame.ack <- errACPWorkerStopped
+				}
+			}
+		}()
+		emittedTools := false
+		res, turnErr := m.runTurn(t.Context(), turn, func(_ context.Context, kind, _ string, _ []acpToolCall) error {
+			if kind == "tools" {
+				emittedTools = true
+			}
+			return nil
+		})
+		w.closeTransport(m, errACPWorkerStopped)
+		m.wg.Wait()
+		close(w.write)
+		require.ErrorIs(t, turnErr, errACPPromptCancelled)
+		require.False(t, emittedTools, "frozen batch must not emit when stopReason is unsolicited cancelled")
+		require.Nil(t, res.toolCalls)
+	})
+}
+
+type acpNopWriteCloser struct{}
+
+func (*acpNopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (*acpNopWriteCloser) Close() error                { return nil }
+
+func TestMistralACPResumedRequiredToolChoice(t *testing.T) {
+	svc, _ := newACPGateway(t, func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected upstream request")
+	})
+
+	runStepRawChoice := func(rawToolChoice, messages string, stream bool) (int, []byte, error) {
+		body := fmt.Sprintf(`{"model":"mistral-small-latest","stream":%t,"tool_choice":%s,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"messages":[%s]}`, stream, rawToolChoice, messages)
+		status, raw, _, err := acpSend(t.Context(), svc, mistralSvcTarget, body)
+		return status, raw, err
+	}
+
+	// 1. tool_choice="required" and forced-function resumes without a new tool call must fail with
+	// errMistralRequiredToolMissing and withhold text.
+	for _, choice := range []struct {
+		name string
+		raw  string
+	}{
+		{"required", `"required"`},
+		{"forced_function", `{"type":"function","function":{"name":"lookup"}}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_missing_stream_%t", choice.name, stream), func(t *testing.T) {
+				msgs := `{"role":"user","content":"tool:lookup"}`
+				status, raw, err := runStepRawChoice(choice.raw, msgs, false)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, status)
+				assistant := gjson.GetBytes(raw, "choices.0.message")
+				id := assistant.Get("tool_calls.0.id").String()
+				require.NotEmpty(t, id)
+				msgs += "," + assistant.Raw + fmt.Sprintf(`,{"role":"tool","tool_call_id":%q,"content":"42"}`, id)
+
+				status2, raw2, err2 := runStepRawChoice(choice.raw, msgs, stream)
+				require.ErrorIs(t, err2, errMistralRequiredToolMissing)
+				require.Zero(t, status2)
+				require.Empty(t, raw2, "withheld text must not be flushed when required tool is missing")
+			})
+		}
+	}
+
+	// 2. tool_choice="required" resume WITH a new tool call succeeds.
+	msgsChain := `{"role":"user","content":"tool-chain:lookup"}`
+	status, raw, err := runStepRawChoice(`"required"`, msgsChain, false)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	assistant := gjson.GetBytes(raw, "choices.0.message")
+	id1 := assistant.Get("tool_calls.0.id").String()
+	msgsChain += "," + assistant.Raw + fmt.Sprintf(`,{"role":"tool","tool_call_id":%q,"content":"first"}`, id1)
+	status, raw, err = runStepRawChoice(`"required"`, msgsChain, false)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "tool_calls", gjson.GetBytes(raw, "choices.0.finish_reason").String())
+
+	// 3. tool_choice="auto" resume streams the first resumed text chunk incrementally BEFORE
+	// the fake agent completes the resumed turn.
+	endGate := filepath.Join(t.TempDir(), "resume-end-gate")
+	releaseEnd := sync.OnceFunc(func() { _ = os.WriteFile(endGate, []byte("done"), 0600) })
+	t.Cleanup(releaseEnd)
+	autoSvc, _ := newACPGateway(t, func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected upstream request")
+	}, "SUB2API_FAKE_RESUME_END_GATE="+acpShellQuote(endGate))
+	autoReq1 := `{"model":"mistral-small-latest","stream":false,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"tool:lookup"}]}`
+	status, raw, _, err = acpSend(t.Context(), autoSvc, mistralSvcTarget, autoReq1)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	assistantAuto := gjson.GetBytes(raw, "choices.0.message")
+	idAuto := assistantAuto.Get("tool_calls.0.id").String()
+	autoReq2 := fmt.Sprintf(`{"model":"mistral-small-latest","stream":true,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"tool:lookup"},%s,{"role":"tool","tool_call_id":%q,"content":"42"}]}`, assistantAuto.Raw, idAuto)
+	account := mistralSvcAccount(mistralModeVibeACP, nil)
+	cAuto := mistralSvcContext(autoReq2)
+	var autoRes *OpenAIForwardResult
+	var autoErr error
+	autoCtx, finishAuto := autoSvc.beginMistralForward(t.Context(), cAuto, account, time.Now(), "mistral-small-latest", &autoRes, &autoErr)
+	respAuto, err := autoSvc.sendMistralCCUpstreamRequest(autoCtx, cAuto, account, mistralSvcTarget, []byte(autoReq2), true, "account-key", "", nil)
+	require.NoError(t, err)
+	readerAuto := bufio.NewReader(respAuto.Body)
+	// First chunk must arrive while endGate is still absent (proving immediate streaming without withholding).
+	firstCh := make(chan string, 1)
+	go func() {
+		line, rerr := readerAuto.ReadString('\n')
+		if rerr != nil {
+			firstCh <- "ERR:" + rerr.Error()
+			return
+		}
+		firstCh <- line
+	}()
+	firstLineAuto := recvACP(t, firstCh, "immediate resumed auto chunk")
+	require.Contains(t, firstLineAuto, "tool result 42")
+	releaseEnd()
+	restAuto, err := io.ReadAll(readerAuto)
+	require.NoError(t, err)
+	require.NoError(t, respAuto.Body.Close())
+	finishAuto()
+	require.Contains(t, firstLineAuto+string(restAuto), "data: [DONE]")
 }

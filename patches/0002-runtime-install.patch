@@ -1,6 +1,6 @@
 diff --git a/backend/internal/service/mistral_acp_install.go b/backend/internal/service/mistral_acp_install.go
 new file mode 100644
-index 0000000..b1a9c2e
+index 0000000..384ebbc
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp_install.go
 @@ -0,0 +1,1144 @@
@@ -1220,10 +1220,10 @@ index 0000000..dcec7be
 +}
 diff --git a/backend/internal/service/mistral_acp_proc_windows.go b/backend/internal/service/mistral_acp_proc_windows.go
 new file mode 100644
-index 0000000..30aa6a3
+index 0000000..51ebba7
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp_proc_windows.go
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,190 @@
 +//go:build windows
 +
 +package service
@@ -1242,6 +1242,16 @@ index 0000000..30aa6a3
 +
 +	"golang.org/x/sys/windows"
 +)
++
++type acpExitCodeError uint32
++
++func (e acpExitCodeError) Error() string {
++	return fmt.Sprintf("vibe-acp exited with code %d", uint32(e))
++}
++
++func (e acpExitCodeError) ExitCode() int {
++	return int(e)
++}
 +
 +// buildWindowsEnvBlock sorts the keys and ignores case for duplicate keys.
 +func buildWindowsEnvBlock(entries []string) ([]uint16, error) {
@@ -1398,7 +1408,7 @@ index 0000000..30aa6a3
 +			return err
 +		}
 +		if code != 0 {
-+			return fmt.Errorf("vibe-acp exited with code %d", code)
++			return acpExitCodeError(code)
 +		}
 +		return nil
 +	}

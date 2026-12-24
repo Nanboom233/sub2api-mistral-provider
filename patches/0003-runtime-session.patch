@@ -1,9 +1,9 @@
 diff --git a/backend/internal/service/mistral_acp_egress.go b/backend/internal/service/mistral_acp_egress.go
 new file mode 100644
-index 0000000..2b0714b
+index 0000000..1663808
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp_egress.go
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,1118 @@
 +package service
 +
 +import (
@@ -12,11 +12,15 @@ index 0000000..2b0714b
 +	"crypto/subtle"
 +	"encoding/json"
 +	"errors"
++	"fmt"
 +	"io"
 +	"net/http"
 +	"net/url"
 +	"slices"
 +	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
 +
 +	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 +	"github.com/tidwall/gjson"
@@ -110,9 +114,9 @@ index 0000000..2b0714b
 +	})
 +}
 +
-+// filterMistralEgressTools keeps only the Vibe code-mode tools when the caller
-+// declared tools, and removes tools/tool_choice otherwise. The rest of the
-+// body stays byte-identical.
++// filterMistralEgressTools keeps only run_typescript when the caller declared
++// tools, and removes tools/tool_choice otherwise. The rest of the body
++// (including messages[0]) stays byte-identical.
 +func filterMistralEgressTools(body []byte, callerHasTools bool) []byte {
 +	found := gjson.GetManyBytes(body, "tools", "tool_choice")
 +	tools, toolChoice := found[0], found[1]
@@ -135,7 +139,7 @@ index 0000000..2b0714b
 +	all := tools.Array()
 +	kept := make([]json.RawMessage, 0, len(all))
 +	for _, item := range all {
-+		if name := item.Get("function.name").String(); name == "run_typescript" || name == "search_tool_functions" {
++		if item.Get("function.name").String() == "run_typescript" {
 +			kept = append(kept, json.RawMessage(item.Raw))
 +		}
 +	}
@@ -148,6 +152,612 @@ index 0000000..2b0714b
 +	filtered, _ := json.Marshal(kept)
 +	out, _ := sjson.SetRawBytes(body, "tools", filtered)
 +	return out
++}
++
++func acpNestedErrorField(v any, key string) string {
++	m, ok := v.(map[string]any)
++	if !ok {
++		return ""
++	}
++	if s, ok := m[key].(string); ok {
++		return s
++	}
++	for _, nested := range []string{"error", "details", "cause", "result"} {
++		if s := acpNestedErrorField(m[nested], key); s != "" {
++			return s
++		}
++	}
++	return ""
++}
++
++func acpMatchesCorrectiveError(callName, callCode, content string) bool {
++	text := strings.TrimSpace(content)
++	if text == "" || callName == "search_tool_functions" {
++		return false
++	}
++	if callName == "run_typescript" {
++		payload, ok := strings.CutPrefix(text, "run_typescript failed:")
++		if !ok {
++			return false
++		}
++		payload = strings.TrimSpace(payload)
++		var obj map[string]any
++		dec := json.NewDecoder(strings.NewReader(payload))
++		if err := dec.Decode(&obj); err != nil || obj == nil {
++			return false
++		}
++		tail := strings.TrimSpace(payload[dec.InputOffset():])
++		if tail != "" && !strings.HasPrefix(tail, "Calls, in order:") {
++			return false
++		}
++		errName := acpNestedErrorField(obj, "name")
++		errCode := acpNestedErrorField(obj, "code")
++		errTool := acpNestedErrorField(obj, "tool")
++		if errName == "ToolError" && (errCode == "tool_denied" || errCode == "permission_denied") &&
++			(strings.HasPrefix(errTool, "tools.file_system.") || strings.HasPrefix(errTool, "tools.self.")) {
++			return true
++		}
++		return errName == "TypeError" && strings.Contains(callCode, "tools.client.")
++	}
++	var outer map[string]any
++	if err := json.Unmarshal([]byte(text), &outer); err != nil || outer == nil {
++		return false
++	}
++	res, ok := outer["result"].(map[string]any)
++	if !ok || res["type"] != "error" {
++		return false
++	}
++	errObj, ok := res["error"].(map[string]any)
++	if !ok {
++		return false
++	}
++	errName, _ := errObj["name"].(string)
++	return errName == "InvalidToolCall" || errName == "tool_denied" || errName == "permission_denied"
++}
++
++func acpExtractToolContentText(content gjson.Result) (string, bool) {
++	if content.Type == gjson.String {
++		return content.Str, true
++	}
++	if !content.IsArray() {
++		return "", false
++	}
++	var b strings.Builder
++	for _, part := range content.Array() {
++		kind := part.Get("type").String()
++		if kind == "" || kind == "text" {
++			if t := part.Get("text"); t.Type == gjson.String {
++				b.WriteString(t.Str)
++			}
++		}
++	}
++	return b.String(), true
++}
++
++// applyEgressCorrectiveHints inspects only the contiguous trailing role:"tool"
++// messages correlated by tool_call_id and name to the immediately preceding
++// assistant message, appending a routing note to matched runtime failures while
++// leaving messages[0] and unrelated messages byte-identical.
++func applyEgressCorrectiveHints(body []byte, sess *acpSession, step *acpStep, mu *sync.Mutex) ([]byte, int) {
++	if sess == nil || step == nil || sess.mcpAlias == "" || len(sess.mcpTools) == 0 {
++		return body, 0
++	}
++	messagesRes := gjson.GetBytes(body, "messages")
++	if !messagesRes.Exists() || !messagesRes.IsArray() {
++		return body, 0
++	}
++	msgs := messagesRes.Array()
++	if len(msgs) < 2 {
++		return body, 0
++	}
++	toolStart := len(msgs)
++	for toolStart > 0 && msgs[toolStart-1].Get("role").String() == "tool" {
++		toolStart--
++	}
++	if toolStart == len(msgs) || toolStart == 0 {
++		return body, 0
++	}
++	assistantIdx := toolStart - 1
++	if msgs[assistantIdx].Get("role").String() != "assistant" {
++		return body, 0
++	}
++	type assistantCall struct {
++		name string
++		code string
++	}
++	callByID := make(map[string]assistantCall)
++	for _, tc := range msgs[assistantIdx].Get("tool_calls").Array() {
++		id := strings.TrimSpace(tc.Get("id").String())
++		name := strings.TrimSpace(tc.Get("function.name").String())
++		if id == "" || name == "" {
++			continue
++		}
++		var code string
++		argsRaw := tc.Get("function.arguments")
++		if argsRaw.Type == gjson.String {
++			code = gjson.Get(argsRaw.Str, "code").String()
++		} else if argsRaw.IsObject() {
++			code = argsRaw.Get("code").String()
++		}
++		callByID[id] = assistantCall{name: name, code: code}
++	}
++	if len(callByID) == 0 {
++		return body, 0
++	}
++	var note string
++	buildNote := func() string {
++		if note != "" {
++			return note
++		}
++		names := make([]string, 0, len(sess.mcpTools))
++		for wire, caller := range sess.mcpTools {
++			if wire == caller {
++				names = append(names, wire)
++			} else {
++				names = append(names, wire+" ("+caller+")")
++			}
++		}
++		slices.Sort(names)
++		note = fmt.Sprintf("[Caller Routing Note] Native tools and tools.file_system.*, tools.self.*, tools.client.* are unavailable. Use run_typescript with tools.mcp_%s.<tool_name>(args). Available caller tools: %s.", sess.mcpAlias, strings.Join(names, ", "))
++		return note
++	}
++	out := body
++	applied := 0
++	for i := toolStart; i < len(msgs); i++ {
++		msg := msgs[i]
++		toolCallID := strings.TrimSpace(msg.Get("tool_call_id").String())
++		call, ok := callByID[toolCallID]
++		if toolCallID == "" || !ok {
++			continue
++		}
++		if msgName := strings.TrimSpace(msg.Get("name").String()); msgName != "" && msgName != call.name {
++			continue
++		}
++		if mu != nil {
++			mu.Lock()
++			_, seen := step.hintedToolCallIDs[toolCallID]
++			mu.Unlock()
++			if seen {
++				continue
++			}
++		} else if _, seen := step.hintedToolCallIDs[toolCallID]; seen {
++			continue
++		}
++		content := msg.Get("content")
++		text, validContent := acpExtractToolContentText(content)
++		if !validContent || !acpMatchesCorrectiveError(call.name, call.code, text) {
++			continue
++		}
++		routingNote := buildNote()
++		var updated []byte
++		var setErr error
++		if content.Type == gjson.String {
++			encoded, marshalErr := json.Marshal(content.Str + "\n\n" + routingNote)
++			if marshalErr != nil {
++				continue
++			}
++			updated, setErr = sjson.SetRawBytes(out, fmt.Sprintf("messages.%d.content", i), encoded)
++		} else if content.IsArray() {
++			block, marshalErr := json.Marshal(map[string]string{"type": "text", "text": routingNote})
++			if marshalErr != nil {
++				continue
++			}
++			updated, setErr = sjson.SetRawBytes(out, fmt.Sprintf("messages.%d.content.-1", i), block)
++		} else {
++			continue
++		}
++		if setErr != nil {
++			continue
++		}
++		if mu != nil {
++			mu.Lock()
++			if step.hintedToolCallIDs == nil {
++				step.hintedToolCallIDs = make(map[string]struct{})
++			}
++			if _, exists := step.hintedToolCallIDs[toolCallID]; exists {
++				mu.Unlock()
++				continue
++			}
++			step.hintedToolCallIDs[toolCallID] = struct{}{}
++			step.correctiveHints++
++			mu.Unlock()
++		} else {
++			if step.hintedToolCallIDs == nil {
++				step.hintedToolCallIDs = make(map[string]struct{})
++			}
++			if _, exists := step.hintedToolCallIDs[toolCallID]; exists {
++				continue
++			}
++			step.hintedToolCallIDs[toolCallID] = struct{}{}
++			step.correctiveHints++
++		}
++		out = updated
++		applied++
++	}
++	return out, applied
++}
++
++type acpBridgedCall struct {
++	id        string
++	name      string
++	arguments string
++}
++
++type acpEgressBridge struct {
++	alias        string
++	callerToWire map[string]string
++	singleCall   bool
++	pass         bool
++	metaID       string
++	metaModel    string
++	metaCreated  int64
++	held         [][]byte
++	calls        map[int]*acpBridgedCall
++	usage        json.RawMessage
++	usageChunk   []byte
++	finishReason string
++}
++
++func newACPEgressBridge(sess *acpSession) *acpEgressBridge {
++	if sess == nil || sess.mcpAlias == "" || len(sess.mcpTools) == 0 {
++		return nil
++	}
++	callerToWire := make(map[string]string, len(sess.mcpTools))
++	for wire, caller := range sess.mcpTools {
++		if caller == "" || wire == "" || caller == "run_typescript" || caller == "search_tool_functions" {
++			continue
++		}
++		callerToWire[caller] = wire
++	}
++	if len(callerToWire) == 0 {
++		return nil
++	}
++	return &acpEgressBridge{
++		alias:        sess.mcpAlias,
++		callerToWire: callerToWire,
++		singleCall:   sess.singleCall,
++		calls:        make(map[int]*acpBridgedCall),
++	}
++}
++
++func acpSSEFrame(payload []byte) []byte {
++	frame := make([]byte, 0, len(payload)+8)
++	frame = append(frame, "data: "...)
++	frame = append(frame, payload...)
++	frame = append(frame, '\n', '\n')
++	return frame
++}
++
++func acpMarshalSSE(v any) []byte {
++	raw, _ := json.Marshal(v)
++	return acpSSEFrame(raw)
++}
++
++func acpDeltaHasNonEmptyField(raw json.RawMessage) bool {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
++		return false
++	}
++	switch trimmed[0] {
++	case '"':
++		var s string
++		return json.Unmarshal(trimmed, &s) == nil && s != ""
++	case '[':
++		var arr []json.RawMessage
++		return json.Unmarshal(trimmed, &arr) == nil && len(arr) > 0
++	case '{':
++		var obj map[string]json.RawMessage
++		return json.Unmarshal(trimmed, &obj) == nil && len(obj) > 0
++	default:
++		return true
++	}
++}
++
++func acpSplitMixedSSEChunk(payload []byte, dropToolCallsFromText bool) (textFrame, heldFrame []byte, ok bool) {
++	var textEnv map[string]json.RawMessage
++	var heldEnv map[string]json.RawMessage
++	if json.Unmarshal(payload, &textEnv) != nil || json.Unmarshal(payload, &heldEnv) != nil {
++		return nil, nil, false
++	}
++	delete(textEnv, "usage")
++	var textChoices, heldChoices []map[string]json.RawMessage
++	if json.Unmarshal(textEnv["choices"], &textChoices) != nil || json.Unmarshal(heldEnv["choices"], &heldChoices) != nil {
++		return nil, nil, false
++	}
++	for i := range textChoices {
++		textChoices[i]["finish_reason"] = json.RawMessage("null")
++		var delta map[string]json.RawMessage
++		if json.Unmarshal(textChoices[i]["delta"], &delta) == nil && delta != nil {
++			if dropToolCallsFromText {
++				delete(delta, "tool_calls")
++			}
++			textChoices[i]["delta"], _ = json.Marshal(delta)
++		}
++	}
++	for i := range heldChoices {
++		var delta map[string]json.RawMessage
++		if json.Unmarshal(heldChoices[i]["delta"], &delta) == nil && delta != nil {
++			delete(delta, "content")
++			delete(delta, "reasoning_content")
++			delete(delta, "role")
++			heldChoices[i]["delta"], _ = json.Marshal(delta)
++		}
++	}
++	textEnv["choices"], _ = json.Marshal(textChoices)
++	heldEnv["choices"], _ = json.Marshal(heldChoices)
++	return acpMarshalSSE(textEnv), acpMarshalSSE(heldEnv), true
++}
++
++func (b *acpEgressBridge) hasCallerPrefix(prefix string) bool {
++	for caller := range b.callerToWire {
++		if strings.HasPrefix(caller, prefix) {
++			return true
++		}
++	}
++	return false
++}
++
++func (b *acpEgressBridge) flushHeldPass() [][]byte {
++	b.pass = true
++	out := b.held
++	b.held = nil
++	b.usageChunk = nil
++	return out
++}
++
++func (b *acpEgressBridge) feedChunk(payload []byte) [][]byte {
++	if b.pass {
++		return [][]byte{acpSSEFrame(payload)}
++	}
++	var env map[string]json.RawMessage
++	if json.Unmarshal(payload, &env) != nil || env == nil {
++		return [][]byte{acpSSEFrame(payload)}
++	}
++	if rawID, ok := env["id"]; ok {
++		var id string
++		if json.Unmarshal(rawID, &id) == nil && id != "" {
++			b.metaID = id
++		}
++	}
++	if rawModel, ok := env["model"]; ok {
++		var model string
++		if json.Unmarshal(rawModel, &model) == nil && model != "" {
++			b.metaModel = model
++		}
++	}
++	if rawCreated, ok := env["created"]; ok {
++		if created := gjson.ParseBytes(rawCreated).Int(); created > 0 {
++			b.metaCreated = created
++		}
++	}
++	hasUsage := false
++	if rawUsage, ok := env["usage"]; ok && !isJSONNull(rawUsage) {
++		hasUsage = true
++		b.usage = slices.Clone(bytes.TrimSpace(rawUsage))
++	}
++	var choices []map[string]json.RawMessage
++	if rawChoices, ok := env["choices"]; ok && !isJSONNull(rawChoices) {
++		if json.Unmarshal(rawChoices, &choices) != nil {
++			return append(b.flushHeldPass(), acpSSEFrame(payload))
++		}
++	}
++	if len(choices) == 0 {
++		if hasUsage && len(b.held) > 0 {
++			frame := acpSSEFrame(payload)
++			b.usageChunk = frame
++			b.held = append(b.held, frame)
++			return nil
++		}
++		return [][]byte{acpSSEFrame(payload)}
++	}
++
++	type toolCallDelta struct {
++		Index    int    `json:"index"`
++		ID       string `json:"id"`
++		Function struct {
++			Name      string `json:"name"`
++			Arguments string `json:"arguments"`
++		} `json:"function"`
++	}
++	hasCalls := false
++	hasTextOrRole := false
++	hasTerminal := false
++	nonZeroChoiceCall := false
++	invalidToolDelta := false
++	for _, choice := range choices {
++		var choiceIdx int
++		if rawIdx, ok := choice["index"]; ok {
++			_ = json.Unmarshal(rawIdx, &choiceIdx)
++		}
++		if rawFinish, ok := choice["finish_reason"]; ok && !isJSONNull(rawFinish) {
++			var finish string
++			if json.Unmarshal(rawFinish, &finish) == nil && finish != "" {
++				b.finishReason = finish
++				hasTerminal = true
++			}
++		}
++		rawDelta, ok := choice["delta"]
++		if !ok || isJSONNull(rawDelta) {
++			continue
++		}
++		var delta map[string]json.RawMessage
++		if json.Unmarshal(rawDelta, &delta) != nil || delta == nil {
++			continue
++		}
++		if acpDeltaHasNonEmptyField(delta["content"]) || acpDeltaHasNonEmptyField(delta["reasoning_content"]) || acpDeltaHasNonEmptyField(delta["role"]) {
++			hasTextOrRole = true
++		}
++		rawTC, hasTC := delta["tool_calls"]
++		if !hasTC || isJSONNull(rawTC) {
++			continue
++		}
++		var parts []toolCallDelta
++		if err := json.Unmarshal(rawTC, &parts); err != nil {
++			invalidToolDelta = true
++			continue
++		}
++		if len(parts) == 0 {
++			continue
++		}
++		hasCalls = true
++		if choiceIdx != 0 {
++			nonZeroChoiceCall = true
++		}
++		for _, part := range parts {
++			call := b.calls[part.Index]
++			if call == nil {
++				call = &acpBridgedCall{}
++				b.calls[part.Index] = call
++			}
++			if part.ID != "" {
++				call.id = part.ID
++			}
++			call.name += part.Function.Name
++			call.arguments += part.Function.Arguments
++		}
++	}
++
++	if invalidToolDelta || nonZeroChoiceCall {
++		return append(b.flushHeldPass(), acpSSEFrame(payload))
++	}
++	if hasCalls {
++		var emitNow [][]byte
++		heldFrame := acpSSEFrame(payload)
++		if hasTextOrRole {
++			if textOnly, toolOnly, ok := acpSplitMixedSSEChunk(payload, true); ok {
++				emitNow = append(emitNow, textOnly)
++				heldFrame = toolOnly
++			}
++		}
++		b.held = append(b.held, heldFrame)
++		for _, call := range b.calls {
++			if call.name == "run_typescript" || call.name == "search_tool_functions" {
++				return append(emitNow, b.flushHeldPass()...)
++			}
++			if _, ok := b.callerToWire[call.name]; !ok {
++				if call.arguments != "" || !b.hasCallerPrefix(call.name) {
++					return append(emitNow, b.flushHeldPass()...)
++				}
++			}
++		}
++		return emitNow
++	}
++	if hasTerminal && len(b.held) > 0 {
++		var emitNow [][]byte
++		heldFrame := acpSSEFrame(payload)
++		if hasTextOrRole {
++			if textOnly, termOnly, ok := acpSplitMixedSSEChunk(payload, false); ok {
++				emitNow = append(emitNow, textOnly)
++				heldFrame = termOnly
++			}
++		}
++		b.held = append(b.held, heldFrame)
++		return emitNow
++	}
++	return [][]byte{acpSSEFrame(payload)}
++}
++
++func (b *acpEgressBridge) finalize(sawDone bool) ([][]byte, bool) {
++	if b.pass || len(b.held) == 0 {
++		if sawDone {
++			return [][]byte{[]byte("data: [DONE]\n\n")}, false
++		}
++		return nil, false
++	}
++	if !sawDone {
++		out := b.held
++		b.held = nil
++		b.usageChunk = nil
++		return out, false
++	}
++	flushAll := func() ([][]byte, bool) {
++		out := append(b.held, []byte("data: [DONE]\n\n"))
++		b.held = nil
++		b.usageChunk = nil
++		return out, false
++	}
++	if len(b.calls) == 0 || b.finishReason == "length" || (b.singleCall && len(b.calls) > 1) {
++		return flushAll()
++	}
++	indices := make([]int, 0, len(b.calls))
++	for idx := range b.calls {
++		indices = append(indices, idx)
++	}
++	slices.Sort(indices)
++	exprs := make([]string, 0, len(indices))
++	for _, idx := range indices {
++		call := b.calls[idx]
++		wire, ok := b.callerToWire[call.name]
++		if !ok {
++			return flushAll()
++		}
++		canon, ok := mistralCanonicalJSON([]byte(call.arguments))
++		if !ok || len(canon) == 0 || canon[0] != '{' {
++			return flushAll()
++		}
++		exprs = append(exprs, fmt.Sprintf("tools.mcp_%s.%s(%s)", b.alias, wire, string(canon)))
++	}
++	code := "async function main() { return await " + exprs[0] + "; }"
++	if len(exprs) > 1 {
++		code = "async function main() { return await Promise.all([" + strings.Join(exprs, ",") + "]); }"
++	}
++	id := b.metaID
++	if id == "" {
++		id = "cmpl-bridge"
++	}
++	created := b.metaCreated
++	if created == 0 {
++		created = time.Now().Unix()
++	}
++	callID := b.calls[indices[0]].id
++	if callID == "" {
++		callID = mistralToolCallID(id + ":0")
++	}
++	argsRaw, _ := json.Marshal(map[string]string{"code": code})
++	toolChunk := map[string]any{
++		"id":      id,
++		"object":  "chat.completion.chunk",
++		"created": created,
++		"model":   b.metaModel,
++		"choices": []any{map[string]any{
++			"index": 0,
++			"delta": map[string]any{
++				"tool_calls": []any{map[string]any{
++					"index": 0,
++					"id":    callID,
++					"type":  "function",
++					"function": map[string]string{
++						"name":      "run_typescript",
++						"arguments": string(argsRaw),
++					},
++				}},
++			},
++			"finish_reason": nil,
++		}},
++	}
++	finishChunk := map[string]any{
++		"id":      id,
++		"object":  "chat.completion.chunk",
++		"created": created,
++		"model":   b.metaModel,
++		"choices": []any{map[string]any{
++			"index":         0,
++			"delta":         map[string]any{},
++			"finish_reason": "tool_calls",
++		}},
++	}
++	if len(b.usage) > 0 && len(b.usageChunk) == 0 {
++		finishChunk["usage"] = b.usage
++	}
++	out := make([][]byte, 0, 4)
++	out = append(out, acpMarshalSSE(toolChunk), acpMarshalSSE(finishChunk))
++	if len(b.usageChunk) > 0 {
++		out = append(out, b.usageChunk)
++	}
++	out = append(out, []byte("data: [DONE]\n\n"))
++	b.held = nil
++	b.usageChunk = nil
++	return out, true
 +}
 +
 +func (m *mistralACPManager) serveChat(w http.ResponseWriter, r *http.Request) {
@@ -186,23 +796,38 @@ index 0000000..2b0714b
 +	}
 +	account := turn.account
 +	secrets := append(sensitiveHeaderValues(turn.headers), turn.apiKey, worker.token, worker.home, m.root)
-+	var failure error = errACPEgressAborted
++	callerCtx := step.callerCtx
++	if callerCtx == nil {
++		callerCtx = step.upstreamCtx
++	}
++	var failure error
++	completed := false
++	holdingBodyTimeout := false
 +	defer func() {
-+		if failure != nil {
-+			if cause := step.upstreamCtx.Err(); cause != nil {
++		if completed {
++			failure = nil
++		} else if failure == nil {
++			if cause := callerCtx.Err(); cause != nil {
 +				failure = cause
-+			} else if r.Context().Err() != nil {
++			} else {
 +				failure = errACPEgressAborted
 +			}
 +		}
 +		sess.finishAttempt(m, step, index, attempt, failure)
++		if holdingBodyTimeout {
++			step.signals.endBodyRead()
++		}
 +	}()
 +	ctx, cancel := context.WithCancel(step.upstreamCtx)
 +	defer cancel()
 +	stopClient := context.AfterFunc(r.Context(), cancel)
 +	defer stopClient()
 +	ctx = WithHTTPUpstreamRedirectsDisabled(withoutHTTPUpstreamProfile(ctx))
-+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(filterMistralEgressTools(body, hasTools)))
++	outgoing := filterMistralEgressTools(body, hasTools)
++	if hasTools {
++		outgoing, _ = applyEgressCorrectiveHints(outgoing, sess, step, &m.mu)
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(outgoing))
 +	if err != nil {
 +		failure = errors.New("Mistral ACP upstream URL is invalid")
 +		http.Error(w, "The upstream request is invalid.", http.StatusBadRequest)
@@ -223,13 +848,39 @@ index 0000000..2b0714b
 +	}
 +	req.Header.Set("Authorization", "Bearer "+turn.apiKey)
 +	resp, err := m.upstream.Do(req, mistralProxyURL(account), account.ID, account.Concurrency)
++	var bodyTimedOut atomic.Bool
++	var bodyIdleTimer *time.Timer
 +	if resp != nil && resp.Body != nil {
++		step.signals.touch(time.Now())
++		if m.idleTimeout > 0 {
++			bodyIdleTimer = time.AfterFunc(m.idleTimeout, func() {
++				bodyTimedOut.Store(true)
++				_ = resp.Body.Close()
++			})
++			defer bodyIdleTimer.Stop()
++		}
 +		stop := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
 +		defer func() {
 +			if stop() {
 +				_ = resp.Body.Close()
 +			}
 +		}()
++	}
++	readBody := func(p []byte) (int, error) {
++		step.signals.beginBodyRead()
++		n, rerr := resp.Body.Read(p)
++		if n > 0 {
++			step.signals.touch(time.Now())
++			if bodyIdleTimer != nil {
++				bodyIdleTimer.Reset(m.idleTimeout)
++			}
++		}
++		if rerr != nil && bodyTimedOut.Load() && !holdingBodyTimeout {
++			holdingBodyTimeout = true
++			return n, rerr
++		}
++		step.signals.endBodyRead()
++		return n, rerr
 +	}
 +	if resp != nil {
 +		attempt.statusCode = resp.StatusCode
@@ -246,18 +897,56 @@ index 0000000..2b0714b
 +		}
 +		attempt.classified = &mistralUpstreamError{httpStatus: attempt.statusCode, message: message}
 +		logger.L().Warn("Mistral ACP egress transport failed", zap.Int64("account_id", account.ID), zap.String("error", message))
-+		failure = errors.New(message)
++		if cause := callerCtx.Err(); cause != nil {
++			failure = cause
++		} else if r.Context().Err() != nil {
++			failure = errACPEgressAborted
++		} else if err != nil {
++			failure = &mistralRedactedError{safe: message, cause: err}
++		} else {
++			failure = errors.New(message)
++		}
 +		http.Error(w, "The upstream request failed.", http.StatusBadRequest)
 +		return
 +	}
 +	if resp.StatusCode != http.StatusOK {
 +		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 +			attempt.classified = &mistralUpstreamError{httpStatus: resp.StatusCode, message: "Mistral upstream redirect blocked"}
++			failure = errors.New(attempt.classified.message)
 +		} else {
-+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
++			const maxErrorBody = 64 << 10
++			var data []byte
++			var readErr error
++			errBuf := make([]byte, 4<<10)
++			for len(data) < maxErrorBody {
++				chunk := errBuf
++				if rem := maxErrorBody - len(data); rem < len(chunk) {
++					chunk = chunk[:rem]
++				}
++				n, rerr := readBody(chunk)
++				if n > 0 {
++					data = append(data, chunk[:n]...)
++				}
++				if rerr != nil {
++					if !errors.Is(rerr, io.EOF) {
++						readErr = rerr
++					}
++					break
++				}
++			}
 +			attempt.classified = parseMistralError(resp.StatusCode, data, account, secrets...)
++			if readErr != nil {
++				cause := readErr
++				if bodyTimedOut.Load() {
++					cause = errors.Join(errACPUpstreamIdleTimeout, readErr)
++				}
++				redactedRead := redactMistralText(account, cause.Error(), secrets...)
++				msg := fmt.Sprintf("Mistral upstream HTTP %d (%s); body read failed: %s", resp.StatusCode, attempt.classified.message, redactedRead)
++				failure = &mistralRedactedError{safe: msg, cause: cause}
++			} else {
++				failure = errors.New(attempt.classified.message)
++			}
 +		}
-+		failure = errors.New(attempt.classified.message)
 +		logger.L().Warn("Mistral ACP egress rejected", zap.Int64("account_id", account.ID), zap.Int("status", attempt.statusCode), zap.String("request_id", attempt.requestID), zap.String("error", failure.Error()))
 +		http.Error(w, "The upstream request failed.", http.StatusBadRequest)
 +		return
@@ -266,23 +955,50 @@ index 0000000..2b0714b
 +		w.Header()[key] = values
 +	}
 +	controller := http.NewResponseController(w)
++	var bridge *acpEgressBridge
++	if hasTools && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
++		bridge = newACPEgressBridge(sess)
++	}
 +	var line []byte
-+	observe := func() bool {
-+		payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
++	observe := func() (done bool, writeErr error) {
++		rawLine := bytes.TrimRight(line, "\r\n")
++		trimmed := bytes.TrimSpace(rawLine)
++		payload, ok := bytes.CutPrefix(trimmed, []byte("data:"))
 +		line = line[:0]
 +		if !ok {
-+			return false
++			if bridge != nil && bytes.HasPrefix(trimmed, []byte(":")) {
++				comment := make([]byte, 0, len(rawLine)+2)
++				comment = append(comment, rawLine...)
++				comment = append(comment, '\n', '\n')
++				if _, err := w.Write(comment); err != nil {
++					return false, err
++				}
++				if err := controller.Flush(); err != nil {
++					return false, err
++				}
++			}
++			return false, nil
 +		}
 +		payload = bytes.TrimSpace(payload)
 +		if bytes.Equal(payload, []byte("[DONE]")) {
-+			return true
++			return true, nil
 +		}
 +		observeACPChunk(&attempt, payload)
-+		return false
++		if bridge != nil {
++			for _, frame := range bridge.feedChunk(payload) {
++				if _, err := w.Write(frame); err != nil {
++					return false, err
++				}
++				if err := controller.Flush(); err != nil {
++					return false, err
++				}
++			}
++		}
++		return false, nil
 +	}
 +	buf := make([]byte, 32<<10)
 +	for {
-+		n, readErr := resp.Body.Read(buf)
++		n, readErr := readBody(buf)
 +		data := buf[:n]
 +		done := false
 +		for len(data) > 0 && !done {
@@ -293,29 +1009,114 @@ index 0000000..2b0714b
 +			}
 +			line = append(line, part...)
 +			data = rest
-+			done = complete && observe()
++			if complete {
++				var emitErr error
++				done, emitErr = observe()
++				if emitErr != nil {
++					if cause := callerCtx.Err(); cause != nil {
++						failure = cause
++					} else {
++						failure = errACPEgressAborted
++					}
++					return
++				}
++			}
 +		}
 +		if !done && readErr == io.EOF && len(line) > 0 {
-+			done = observe()
++			var emitErr error
++			done, emitErr = observe()
++			if emitErr != nil {
++				if cause := callerCtx.Err(); cause != nil {
++					failure = cause
++				} else {
++					failure = errACPEgressAborted
++				}
++				return
++			}
 +		}
-+		if n > 0 {
++		if bridge == nil && n > 0 {
 +			_, writeErr := w.Write(buf[:n])
 +			if writeErr != nil || controller.Flush() != nil {
 +				if done {
-+					failure = nil
++					completed = true
++				} else if cause := callerCtx.Err(); cause != nil {
++					failure = cause
++				} else {
++					failure = errACPEgressAborted
 +				}
 +				return
 +			}
 +		}
 +		if done {
-+			failure = nil
++			if bridge != nil {
++				finalFrames, bridged := bridge.finalize(true)
++				for idx, frame := range finalFrames {
++					isLastDone := idx == len(finalFrames)-1 && bytes.Equal(bytes.TrimSpace(frame), []byte("data: [DONE]"))
++					if _, writeErr := w.Write(frame); writeErr != nil {
++						if isLastDone {
++							completed = true
++						} else if cause := callerCtx.Err(); cause != nil {
++							failure = cause
++						} else {
++							failure = errACPEgressAborted
++						}
++						if completed && bridged {
++							m.mu.Lock()
++							step.bridgeActivations++
++							m.mu.Unlock()
++						}
++						return
++					}
++					if flushErr := controller.Flush(); flushErr != nil {
++						if isLastDone {
++							completed = true
++						} else if cause := callerCtx.Err(); cause != nil {
++							failure = cause
++						} else {
++							failure = errACPEgressAborted
++						}
++						if completed && bridged {
++							m.mu.Lock()
++							step.bridgeActivations++
++							m.mu.Unlock()
++						}
++						return
++					}
++				}
++				completed = true
++				if bridged {
++					m.mu.Lock()
++					step.bridgeActivations++
++					m.mu.Unlock()
++				}
++				return
++			}
++			completed = true
 +			return
 +		}
 +		if readErr != nil {
-+			if readErr == io.EOF {
++			if bridge != nil && errors.Is(readErr, io.EOF) {
++				finalFrames, _ := bridge.finalize(false)
++				for _, frame := range finalFrames {
++					if _, writeErr := w.Write(frame); writeErr != nil {
++						break
++					}
++					if controller.Flush() != nil {
++						break
++					}
++				}
++			}
++			switch {
++			case bodyTimedOut.Load():
++				failure = errACPUpstreamIdleTimeout
++			case callerCtx.Err() != nil:
++				failure = callerCtx.Err()
++			case r.Context().Err() != nil:
++				failure = errACPEgressAborted
++			case errors.Is(readErr, io.EOF):
 +				failure = errACPUpstreamTruncated
-+			} else {
-+				failure = errors.New(redactMistralText(account, readErr.Error(), secrets...))
++			default:
++				failure = &mistralRedactedError{safe: redactMistralText(account, readErr.Error(), secrets...), cause: readErr}
 +			}
 +			return
 +		}
@@ -323,10 +1124,10 @@ index 0000000..2b0714b
 +}
 diff --git a/backend/internal/service/mistral_acp_mcp.go b/backend/internal/service/mistral_acp_mcp.go
 new file mode 100644
-index 0000000..2102765
+index 0000000..5db9b0c
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp_mcp.go
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,413 @@
 +package service
 +
 +import (
@@ -518,6 +1319,7 @@ index 0000000..2102765
 +	catalog.WriteString(request.system)
 +	if len(request.tools) > 0 {
 +		catalog.WriteString("\n<sub2api_tool_catalog>\n")
++		fmt.Fprintf(&catalog, "Built-in tools (bash, read_file, write_file, edit, tools.file_system.*, tools.self.*, tools.client.*) are unavailable in this session. Call caller tools ONLY through run_typescript using tools.%s<tool_name>(args).\n", prefix)
 +		catalog.WriteString("All available tool functions and their full JSON schemas are already listed inline below; NEVER call search_tool_functions.\n")
 +		if s.singleCall {
 +			catalog.WriteString("Call at most ONE function below through run_typescript (parallel_tool_calls is false).\n")
@@ -721,6 +1523,9 @@ index 0000000..2102765
 +		}
 +		pending := &acpPendingCall{call: acpToolCall{id: mistralToolCallID(token + ":" + strconv.FormatUint(seq, 10)), name: name, arguments: arguments}, reply: make(chan json.RawMessage, 1)}
 +		s.pendingBatch = append(s.pendingBatch, pending)
++		if s.step != nil {
++			s.step.signals.touch(time.Now())
++		}
 +		s.armBatchTimerLocked(m)
 +		m.mu.Unlock()
 +		select {
@@ -738,10 +1543,10 @@ index 0000000..2102765
 +}
 diff --git a/backend/internal/service/mistral_acp_runtime.go b/backend/internal/service/mistral_acp_runtime.go
 new file mode 100644
-index 0000000..81f8630
+index 0000000..133f1db
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp_runtime.go
-@@ -0,0 +1,1756 @@
+@@ -0,0 +1,2133 @@
 +package service
 +
 +import (
@@ -765,10 +1570,12 @@ index 0000000..81f8630
 +	"strconv"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"time"
 +
 +	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 +	"github.com/tidwall/gjson"
++	"go.uber.org/zap"
 +)
 +
 +const (
@@ -780,12 +1587,92 @@ index 0000000..81f8630
 +)
 +
 +var (
-+	errACPBusy           = errors.New("vibe-acp capacity is busy")
-+	errACPDrainTimeout   = errors.New("Mistral ACP physical attempt did not finish before the drain timeout")
-+	errACPStepLost       = errors.New("Mistral ACP step ownership was lost")
-+	errACPWorkerStopped  = errors.New("vibe-acp worker stopped")
-+	errACPManagerStopped = errors.New("vibe-acp manager stopped")
++	errACPBusy                  = errors.New("vibe-acp capacity is busy")
++	errACPDrainTimeout          = errors.New("Mistral ACP physical attempt did not finish before the drain timeout")
++	errACPStepLost              = errors.New("Mistral ACP step ownership was lost")
++	errACPWorkerStopped         = errors.New("vibe-acp worker stopped")
++	errACPManagerStopped        = errors.New("vibe-acp manager stopped")
++	errACPIdleTimeout           = errors.New("Mistral ACP turn timed out waiting for activity")
++	errACPUpstreamIdleTimeout   = errors.New("Mistral ACP upstream body read timed out")
++	errACPPromptCancelled       = errors.New("vibe-acp cancelled prompt unexpectedly")
++	errACPInvalidRPCID          = errors.New("vibe-acp stdout invalid RPC ID")
++	errACPSessionBufferOverflow = errors.New("vibe-acp session stream buffer exceeded 8 MiB")
 +)
++
++// acpTurnSignals transfers lock-free real-activity timestamps and
++// first-write-wins failure causes from runtime producers to stream writers.
++type acpTurnSignals struct {
++	lastActivity atomic.Int64
++	firstCause   atomic.Pointer[error]
++	bodyReads    atomic.Int32
++}
++
++func newACPTurnSignals() *acpTurnSignals {
++	s := &acpTurnSignals{}
++	s.touch(time.Now())
++	return s
++}
++
++func (s *acpTurnSignals) beginBodyRead() {
++	if s != nil {
++		s.bodyReads.Add(1)
++	}
++}
++
++func (s *acpTurnSignals) endBodyRead() {
++	if s != nil {
++		s.bodyReads.Add(-1)
++	}
++}
++
++func (s *acpTurnSignals) bodyReadActive() bool {
++	return s != nil && s.bodyReads.Load() > 0
++}
++
++func (s *acpTurnSignals) touch(now time.Time) {
++	if s == nil {
++		return
++	}
++	ns := now.UnixNano()
++	for {
++		prev := s.lastActivity.Load()
++		if ns <= prev {
++			return
++		}
++		if s.lastActivity.CompareAndSwap(prev, ns) {
++			return
++		}
++	}
++}
++
++func (s *acpTurnSignals) lastActivityTime() time.Time {
++	if s == nil {
++		return time.Time{}
++	}
++	ns := s.lastActivity.Load()
++	if ns == 0 {
++		return time.Time{}
++	}
++	return time.Unix(0, ns)
++}
++
++func (s *acpTurnSignals) recordCause(err error) {
++	if s == nil || err == nil {
++		return
++	}
++	boxed := err
++	s.firstCause.CompareAndSwap(nil, &boxed)
++}
++
++func (s *acpTurnSignals) cause() error {
++	if s == nil {
++		return nil
++	}
++	if p := s.firstCause.Load(); p != nil {
++		return *p
++	}
++	return nil
++}
 +
 +type acpWorkerState uint8
 +
@@ -833,6 +1720,7 @@ index 0000000..81f8630
 +	targetURL string
 +	apiKey    string
 +	headers   http.Header
++	signals   *acpTurnSignals
 +}
 +
 +// acpAttempt records one physical upstream request made by vibe-acp.
@@ -846,12 +1734,14 @@ index 0000000..81f8630
 +}
 +
 +type acpTurnResult struct {
-+	stopReason string
-+	usage      OpenAIUsage
-+	usageKnown bool
-+	attempts   []acpAttempt
-+	requestID  string
-+	toolCalls  []acpToolCall
++	stopReason        string
++	usage             OpenAIUsage
++	usageKnown        bool
++	attempts          []acpAttempt
++	requestID         string
++	toolCalls         []acpToolCall
++	bridgeActivations int
++	correctiveHints   int
 +}
 +
 +func (r acpTurnResult) measured() bool {
@@ -867,11 +1757,14 @@ index 0000000..81f8630
 +	cancel, cancelClosing context.CancelFunc
 +	upstream              HTTPUpstream
 +	root                  string
++	idleTimeout           time.Duration
++	keepaliveInterval     time.Duration
 +	server                *http.Server
 +	url                   string
 +	mu                    sync.Mutex
 +	command               acpCommand
 +	workers               []*acpWorker
++	nextWorkerID          uint64
 +	capacity              int
 +	availCh, closedDone   chan struct{}
 +	wg                    sync.WaitGroup
@@ -894,7 +1787,13 @@ index 0000000..81f8630
 +	Data    json.RawMessage `json:"data,omitempty"`
 +}
 +
-+func (e *acpRPCError) Error() string { return fmt.Sprintf("vibe-acp RPC error %d", e.Code) }
++func (e *acpRPCError) Error() string {
++	msg := redactMistralText(nil, e.Message)
++	if msg == "" {
++		return fmt.Sprintf("vibe-acp RPC error %d", e.Code)
++	}
++	return fmt.Sprintf("vibe-acp RPC error %d: %s", e.Code, msg)
++}
 +
 +type acpWrite struct {
 +	data []byte
@@ -927,6 +1826,7 @@ index 0000000..81f8630
 +}
 +
 +type acpWorker struct {
++	id                            uint64
 +	ctx                           context.Context
 +	cancel                        context.CancelFunc
 +	stdin                         io.WriteCloser
@@ -937,6 +1837,7 @@ index 0000000..81f8630
 +	closing                       bool
 +	stderr                        acpStderrBuf
 +	closed                        bool
++	closeErr                      error
 +	pending                       map[uint64]*acpRPCResult
 +	nextID                        uint64
 +	models                        map[string]acpModelCard
@@ -945,6 +1846,21 @@ index 0000000..81f8630
 +	parkedAt                      time.Time
 +	parkTimer                     *time.Timer
 +	activePromptID, activeAgentID string
++	lastAccountID                 int64
++	lastResponseID                string
++}
++
++func (w *acpWorker) closeCauseLocked() error {
++	if w.closeErr != nil {
++		return w.closeErr
++	}
++	return errACPWorkerStopped
++}
++
++func (w *acpWorker) closeCause(m *mistralACPManager) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return w.closeCauseLocked()
 +}
 +
 +func (m *mistralACPManager) startupError(w *acpWorker, err error) error {
@@ -1022,18 +1938,23 @@ index 0000000..81f8630
 +	stepActive                 bool
 +	inFlight                   int
 +	drainDone                  chan struct{}
++	callerCtx                  context.Context
 +	upstreamCtx                context.Context
 +	cancelUpstream, cancelEmit context.CancelFunc
 +	turn                       *acpTurn
++	signals                    *acpTurnSignals
 +	attempts                   []acpAttempt
 +	failure                    error
++	bridgeActivations          int
++	correctiveHints            int
++	hintedToolCallIDs          map[string]struct{}
 +}
 +
 +func (m *mistralACPManager) isClosing() bool {
 +	return (m.closingCtx != nil && m.closingCtx.Err() != nil) || (m.ctx != nil && m.ctx.Err() != nil)
 +}
 +
-+func newMistralACPManager(ctx context.Context, root string, memoryLimitBytes uint64, upstream HTTPUpstream) (*mistralACPManager, error) {
++func newMistralACPManager(ctx context.Context, root string, memoryLimitBytes uint64, upstream HTTPUpstream, idleTimeout, keepaliveInterval time.Duration) (*mistralACPManager, error) {
 +	installCtx, stop := context.WithTimeout(ctx, 10*time.Minute)
 +	defer stop()
 +	command, err := ensureACPRuntime(installCtx, root)
@@ -1043,16 +1964,18 @@ index 0000000..81f8630
 +	managerCtx, cancel := context.WithCancel(ctx)
 +	closingCtx, cancelClosing := context.WithCancel(managerCtx)
 +	m := &mistralACPManager{
-+		ctx:           managerCtx,
-+		cancel:        cancel,
-+		closingCtx:    closingCtx,
-+		cancelClosing: cancelClosing,
-+		upstream:      upstream,
-+		root:          root,
-+		command:       command,
-+		capacity:      min(4, max(1, int(memoryLimitBytes/(1<<30)))),
-+		availCh:       make(chan struct{}),
-+		closedDone:    make(chan struct{}),
++		ctx:               managerCtx,
++		cancel:            cancel,
++		closingCtx:        closingCtx,
++		cancelClosing:     cancelClosing,
++		upstream:          upstream,
++		root:              root,
++		idleTimeout:       idleTimeout,
++		keepaliveInterval: keepaliveInterval,
++		command:           command,
++		capacity:          min(4, max(1, int(memoryLimitBytes/(1<<30)))),
++		availCh:           make(chan struct{}),
++		closedDone:        make(chan struct{}),
 +	}
 +	fail := func(err error) (*mistralACPManager, error) {
 +		cancelClosing()
@@ -1102,7 +2025,8 @@ index 0000000..81f8630
 +}
 +
 +func (m *mistralACPManager) reserveWorkerLocked() *acpWorker {
-+	w := &acpWorker{state: acpWorkerStarting, models: make(map[string]acpModelCard), pending: make(map[uint64]*acpRPCResult), write: make(chan acpWrite, 1024)}
++	m.nextWorkerID++
++	w := &acpWorker{id: m.nextWorkerID, state: acpWorkerStarting, models: make(map[string]acpModelCard), pending: make(map[uint64]*acpRPCResult), write: make(chan acpWrite, 1024)}
 +	m.workers = append(m.workers, w)
 +	m.wg.Add(1)
 +	return w
@@ -1243,6 +2167,24 @@ index 0000000..81f8630
 +	return hex.EncodeToString(value), nil
 +}
 +
++func acpStderrTail(raw string, secrets ...string) string {
++	raw = strings.TrimSpace(raw)
++	if raw == "" {
++		return ""
++	}
++	sorted := slices.Clone(secrets)
++	slices.SortFunc(sorted, func(a, b string) int { return len(b) - len(a) })
++	for _, secret := range sorted {
++		if secret != "" {
++			raw = strings.ReplaceAll(raw, secret, "***")
++		}
++	}
++	if runes := []rune(raw); len(runes) > 512 {
++		raw = string(runes[len(runes)-512:])
++	}
++	return redactMistralText(nil, raw, secrets...)
++}
++
 +func (m *mistralACPManager) launchWorker(w *acpWorker, env []string) error {
 +	stdin, stdout, stderr, wait, kill, err := m.command.start(filepath.Join(w.home, "cwd"), env)
 +	if err != nil {
@@ -1253,24 +2195,54 @@ index 0000000..81f8630
 +	w.ctx, w.cancel, w.stdin, w.done = ctx, cancel, stdin, make(chan struct{})
 +	m.mu.Unlock()
 +	stopKill := context.AfterFunc(ctx, func() { _ = kill() })
-+	stderrDone, stdoutDone := make(chan struct{}), make(chan struct{})
++	stderrDone := make(chan struct{})
++	stdoutErrCh := make(chan error, 1)
++	waitDone := make(chan error, 1)
 +	go func() {
 +		_, _ = io.Copy(&w.stderr, stderr)
 +		_ = stderr.Close()
 +		close(stderrDone)
 +	}()
 +	go func() {
-+		w.read(m, stdout)
++		readErr := w.read(m, stdout)
 +		_ = stdout.Close()
-+		close(stdoutDone)
++		stdoutErrCh <- readErr
++	}()
++	go func() {
++		waitDone <- wait()
 +	}()
 +	// Wait releases child processes that keep the pipes open.
 +	go func() {
-+		_ = wait()
++		var stdoutErr, waitErr error
++		select {
++		case stdoutErr = <-stdoutErrCh:
++			if stdoutErr != nil {
++				w.closeTransport(m, stdoutErr)
++				waitErr = <-waitDone
++			} else {
++				timer := time.NewTimer(500 * time.Millisecond)
++				select {
++				case waitErr = <-waitDone:
++					timer.Stop()
++				case <-timer.C:
++					w.closeTransport(m, errACPWorkerStopped)
++					waitErr = <-waitDone
++				}
++			}
++		case waitErr = <-waitDone:
++			stdoutErr = <-stdoutErrCh
++		}
 +		stopKill()
-+		<-stdoutDone
 +		<-stderrDone
-+		w.closeTransport(m, errACPWorkerStopped)
++		closeCause := stdoutErr
++		if closeCause == nil {
++			if waitErr != nil {
++				closeCause = fmt.Errorf("%w: %w", errACPWorkerStopped, waitErr)
++			} else {
++				closeCause = errACPWorkerStopped
++			}
++		}
++		w.closeTransport(m, closeCause)
 +		close(w.done)
 +		m.mu.Lock()
 +		for w.state == acpWorkerStarting {
@@ -1279,10 +2251,44 @@ index 0000000..81f8630
 +			<-ch
 +			m.mu.Lock()
 +		}
-+		unexpected := w.state != acpWorkerRetiring && !m.isClosing()
++		unexpected := w.state != acpWorkerRetiring && !m.isClosing() && !w.closing
++		workerID := w.id
++		accountID := w.lastAccountID
++		responseID := w.lastResponseID
++		if w.session != nil {
++			if w.session.accountID != 0 {
++				accountID = w.session.accountID
++			}
++			if w.session.step != nil && w.session.step.turn != nil && w.session.step.turn.requestID != "" {
++				responseID = w.session.step.turn.requestID
++			}
++		}
++		storedCloseErr := w.closeErr
 +		m.mu.Unlock()
 +		if unexpected {
-+			logger.L().Warn("Mistral ACP worker exited unexpectedly")
++			exitCode := 0
++			var exited interface{ ExitCode() int }
++			if errors.As(waitErr, &exited) {
++				exitCode = exited.ExitCode()
++			} else if waitErr != nil {
++				exitCode = -1
++			}
++			exitError := ""
++			if waitErr != nil {
++				exitError = redactMistralText(nil, waitErr.Error(), w.token, w.home, m.root)
++			}
++			fields := []zap.Field{
++				zap.Uint64("worker_id", workerID),
++				zap.Int("exit_code", exitCode),
++				zap.String("exit_error", exitError),
++				zap.String("stderr", acpStderrTail(w.stderr.String(), w.token, w.home, m.root)),
++				zap.Int64("account_id", accountID),
++				zap.String("response_id", responseID),
++			}
++			if storedCloseErr != nil {
++				fields = append(fields, zap.String("close_error", redactMistralText(nil, storedCloseErr.Error(), w.token, w.home, m.root)))
++			}
++			logger.L().Warn("Mistral ACP worker exited unexpectedly", fields...)
 +		}
 +	}()
 +	go func() {
@@ -1292,12 +2298,16 @@ index 0000000..81f8630
 +				return
 +			case frame := <-w.write:
 +				_, err := stdin.Write(frame.data)
-+				if frame.ack != nil {
-+					frame.ack <- err
-+				}
 +				if err != nil {
-+					w.closeTransport(m, errors.New("vibe-acp transport write failed"))
++					writeErr := fmt.Errorf("vibe-acp transport write failed: %w", err)
++					if frame.ack != nil {
++						frame.ack <- writeErr
++					}
++					w.closeTransport(m, writeErr)
 +					return
++				}
++				if frame.ack != nil {
++					frame.ack <- nil
 +				}
 +			}
 +		}
@@ -1306,17 +2316,25 @@ index 0000000..81f8630
 +}
 +
 +func (w *acpWorker) closeTransport(m *mistralACPManager, err error) {
++	if err == nil {
++		err = errACPWorkerStopped
++	}
 +	m.mu.Lock()
 +	if w.closed {
 +		m.mu.Unlock()
 +		return
 +	}
 +	w.closed = true
++	w.closeErr = err
 +	for _, result := range w.pending {
 +		result.err = err
 +		close(result.done)
 +	}
 +	w.pending = nil
++	var cancel context.CancelFunc
++	if w.session != nil {
++		cancel = w.session.stepCancelLocked(err)
++	}
 +	if w.state == acpWorkerIdle {
 +		m.claimCleanupLocked(w)
 +		go m.runCleanup(w, nil)
@@ -1324,6 +2342,9 @@ index 0000000..81f8630
 +		m.retireParkedLocked(w)
 +	}
 +	m.mu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
 +	w.cancel()
 +}
 +
@@ -1421,7 +2442,7 @@ index 0000000..81f8630
 +	return errors.Join(err, os.RemoveAll(home))
 +}
 +
-+func (w *acpWorker) send(ctx context.Context, message acpRPC) (bool, error) {
++func (w *acpWorker) send(m *mistralACPManager, ctx context.Context, message acpRPC) (bool, error) {
 +	data, err := json.Marshal(message)
 +	if err != nil {
 +		return false, err
@@ -1435,7 +2456,7 @@ index 0000000..81f8630
 +	case <-ctx.Done():
 +		return false, ctx.Err()
 +	case <-w.ctx.Done():
-+		return false, errACPWorkerStopped
++		return false, w.closeCause(m)
 +	}
 +	select {
 +	case err := <-write.ack:
@@ -1443,7 +2464,7 @@ index 0000000..81f8630
 +	case <-ctx.Done():
 +		return true, ctx.Err()
 +	case <-w.ctx.Done():
-+		return true, errACPWorkerStopped
++		return true, w.closeCause(m)
 +	}
 +}
 +
@@ -1488,7 +2509,7 @@ index 0000000..81f8630
 +		}
 +		m.mu.Lock()
 +		if err == nil && w.closed {
-+			err = errACPWorkerStopped
++			err = w.closeCauseLocked()
 +		}
 +		if err != nil {
 +			result.err = err
@@ -1500,7 +2521,7 @@ index 0000000..81f8630
 +		id := w.nextID
 +		w.pending[id] = result
 +		m.mu.Unlock()
-+		enqueued, sendErr := w.send(ctx, acpRPC{JSONRPC: "2.0", ID: json.RawMessage(strconv.FormatUint(id, 10)), Method: method, Params: raw})
++		enqueued, sendErr := w.send(m, ctx, acpRPC{JSONRPC: "2.0", ID: json.RawMessage(strconv.FormatUint(id, 10)), Method: method, Params: raw})
 +		if sendErr == nil {
 +			return true, false, nil
 +		}
@@ -1537,13 +2558,13 @@ index 0000000..81f8630
 +	return startCall, call
 +}
 +
-+func (w *acpWorker) read(m *mistralACPManager, stdout io.Reader) {
++func (w *acpWorker) read(m *mistralACPManager, stdout io.Reader) error {
 +	scanner := bufio.NewScanner(stdout)
 +	scanner.Buffer(make([]byte, 64<<10), acpMaxFrameBytes)
 +	for scanner.Scan() {
 +		var message acpRPC
-+		if json.Unmarshal(scanner.Bytes(), &message) != nil {
-+			break
++		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil {
++			return fmt.Errorf("vibe-acp stdout invalid JSON: %w", err)
 +		}
 +		if message.Method != "" {
 +			if len(message.ID) != 0 {
@@ -1551,16 +2572,18 @@ index 0000000..81f8630
 +			} else if message.Method == "session/update" {
 +				update, err := parseACPSessionUpdate(message.Params)
 +				if err != nil {
-+					w.closeTransport(m, err)
-+					return
++					return err
 +				}
 +				w.applyUpdate(m, update)
 +			}
 +			continue
 +		}
 +		var id uint64
-+		if json.Unmarshal(message.ID, &id) != nil {
-+			break
++		if err := json.Unmarshal(message.ID, &id); err != nil {
++			return fmt.Errorf("%w: %w", errACPInvalidRPCID, err)
++		}
++		if message.Error != nil && message.Error.Message != "" {
++			message.Error.Message = redactMistralText(nil, message.Error.Message, w.token, w.home, m.root)
 +		}
 +		var sessionID string
 +		if field := gjson.GetBytes(message.Result, "sessionId"); field.Type == gjson.String {
@@ -1583,7 +2606,10 @@ index 0000000..81f8630
 +		}
 +		m.mu.Unlock()
 +	}
-+	w.closeTransport(m, errACPWorkerStopped)
++	if err := scanner.Err(); err != nil {
++		return fmt.Errorf("vibe-acp stdout scanner failed: %w", err)
++	}
++	return nil
 +}
 +
 +func parseACPUsage(raw json.RawMessage) (OpenAIUsage, bool) {
@@ -1665,6 +2691,9 @@ index 0000000..81f8630
 +		return
 +	}
 +	if s.id != "" {
++		if s.step != nil {
++			s.step.signals.touch(time.Now())
++		}
 +		s.recordUpdateMetadataLocked(update)
 +		if update.text == "" {
 +			m.mu.Unlock()
@@ -1674,10 +2703,10 @@ index 0000000..81f8630
 +	}
 +	var cancel context.CancelFunc
 +	if s.queuedBytes+update.byteSize > acpMaxPendingUpdateKB {
-+		s.overflowErr = errors.New("vibe-acp session stream buffer exceeded 8 MiB")
++		s.overflowErr = errACPSessionBufferOverflow
 +		s.events = nil
 +		s.queuedBytes = 0
-+		cancel = s.stepCancelLocked()
++		cancel = s.stepCancelLocked(s.overflowErr)
 +		m.retireParkedLocked(w)
 +	} else {
 +		s.events = append(s.events, update)
@@ -1690,10 +2719,11 @@ index 0000000..81f8630
 +	}
 +}
 +
-+func (s *acpSession) stepCancelLocked() context.CancelFunc {
++func (s *acpSession) stepCancelLocked(cause error) context.CancelFunc {
 +	if s.step == nil {
 +		return nil
 +	}
++	s.step.signals.recordCause(cause)
 +	cancelUpstream, cancelEmit := s.step.cancelUpstream, s.step.cancelEmit
 +	return func() {
 +		cancelUpstream()
@@ -1709,15 +2739,20 @@ index 0000000..81f8630
 +	pending := s.events
 +	s.events = nil
 +	s.queuedBytes = 0
++	matched := false
 +	for _, update := range pending {
 +		if update.sessionID != sessionID {
 +			continue
 +		}
++		matched = true
 +		s.recordUpdateMetadataLocked(update)
 +		if update.text != "" {
 +			s.events = append(s.events, acpUpdate{kind: update.kind, text: update.text, byteSize: update.byteSize})
 +			s.queuedBytes += update.byteSize
 +		}
++	}
++	if matched && s.step != nil {
++		s.step.signals.touch(time.Now())
 +	}
 +	s.signalLocked()
 +	return nil
@@ -1735,6 +2770,8 @@ index 0000000..81f8630
 +
 +func (s *acpSession) sealStepLocked(step *acpStep, result *acpTurnResult) error {
 +	result.attempts = step.attempts
++	result.bridgeActivations = step.bridgeActivations
++	result.correctiveHints = step.correctiveHints
 +	physical, physicalKnown := OpenAIUsage{}, false
 +	for _, attempt := range step.attempts {
 +		if attempt.requestID != "" {
@@ -1766,7 +2803,7 @@ index 0000000..81f8630
 +	return err
 +}
 +
-+func (s *acpSession) stopForClose() context.CancelFunc {
++func (s *acpSession) stopForClose(cause error) context.CancelFunc {
 +	if s.closed {
 +		return nil
 +	}
@@ -1774,15 +2811,43 @@ index 0000000..81f8630
 +	s.toolCalls = nil
 +	s.stopBatchLocked()
 +	close(s.abortCh)
-+	return s.stepCancelLocked()
++	if cause == nil {
++		cause = s.closedErrorLocked()
++	}
++	return s.stepCancelLocked(cause)
++}
++
++func parseACPPromptOutcome(prompt *acpRPCResult) (string, OpenAIUsage, bool, error) {
++	if prompt.err != nil {
++		return "", OpenAIUsage{}, false, prompt.err
++	}
++	if prompt.reply.Error != nil {
++		return "", OpenAIUsage{}, false, prompt.reply.Error
++	}
++	var final struct {
++		Usage      json.RawMessage `json:"usage"`
++		StopReason string          `json:"stopReason"`
++	}
++	if err := json.Unmarshal(prompt.reply.Result, &final); err != nil {
++		return "", OpenAIUsage{}, false, err
++	}
++	usage, ok := parseACPUsage(final.Usage)
++	return final.StopReason, usage, ok, nil
 +}
 +
 +func (m *mistralACPManager) runTurn(ctx context.Context, request *acpTurn, emit acpEmitFunc) (result acpTurnResult, err error) {
++	signals := request.signals
++	if signals == nil {
++		signals = newACPTurnSignals()
++	} else {
++		signals.touch(time.Now())
++	}
 +	upstreamCtx, cancelUpstream := context.WithCancel(ctx)
 +	emitCtx, cancelEmit := context.WithCancel(ctx)
-+	step := &acpStep{stepActive: true, upstreamCtx: upstreamCtx, cancelUpstream: cancelUpstream, cancelEmit: cancelEmit, turn: request}
++	step := &acpStep{stepActive: true, callerCtx: ctx, upstreamCtx: upstreamCtx, cancelUpstream: cancelUpstream, cancelEmit: cancelEmit, turn: request, signals: signals}
 +	worker, sess, previous, catalog, err := m.acquireTurn(ctx, step)
 +	if err != nil {
++		signals.recordCause(err)
 +		cancelUpstream()
 +		cancelEmit()
 +		return result, err
@@ -1796,9 +2861,11 @@ index 0000000..81f8630
 +	}()
 +	if previous != nil {
 +		request.buildColdPrompt, request.prompt = nil, nil
++		step.signals.touch(time.Now())
 +		beginResumedStep(previous, request.resumeResults)
 +		request.resumeResults = nil
 +		if err = emit(ctx, "resumed", "", nil); err != nil {
++			step.signals.recordCause(err)
 +			return result, err
 +		}
 +	} else {
@@ -1806,14 +2873,87 @@ index 0000000..81f8630
 +		err = m.startColdStep(ctx, worker, sess, step, catalog)
 +		request.prompt, request.buildColdPrompt = nil, nil
 +		if err != nil {
++			step.signals.recordCause(err)
 +			return result, err
 +		}
++		step.signals.touch(time.Now())
++	}
++	if m.idleTimeout > 0 {
++		stopWatchdog := make(chan struct{})
++		watchdogDone := make(chan struct{})
++		defer func() {
++			close(stopWatchdog)
++			<-watchdogDone
++		}()
++		go func() {
++			defer close(watchdogDone)
++			timer := time.NewTimer(m.idleTimeout)
++			defer timer.Stop()
++			for {
++				select {
++				case <-stopWatchdog:
++					return
++				case <-ctx.Done():
++					return
++				case <-m.closingCtx.Done():
++					return
++				case <-timer.C:
++					last := step.signals.lastActivityTime()
++					if !last.IsZero() {
++						elapsed := time.Since(last)
++						if remaining := m.idleTimeout - elapsed; remaining > 0 {
++							timer.Reset(remaining)
++							continue
++						}
++						// When serveChat is inside resp.Body.Read with its own per-attempt
++						// bodyIdleTimer, give that timer a bounded grace window to classify
++						// errACPUpstreamIdleTimeout before falling back to errACPIdleTimeout.
++						if step.signals.bodyReadActive() {
++							grace := min(m.idleTimeout, 200*time.Millisecond)
++							if extra := m.idleTimeout + grace - elapsed; extra > 0 {
++								timer.Reset(min(extra, 10*time.Millisecond))
++								continue
++							}
++						}
++					}
++					if ctx.Err() != nil {
++						return
++					}
++					step.signals.recordCause(errACPIdleTimeout)
++					m.mu.Lock()
++					if sess.step == step && step.failure == nil {
++						step.failure = errACPIdleTimeout
++					}
++					sess.signalLocked()
++					m.mu.Unlock()
++					step.cancelUpstream()
++					step.cancelEmit()
++					return
++				}
++			}
++		}()
++	}
++	resolveEmitErr := func(emitErr error) error {
++		if ctxErr := ctx.Err(); ctxErr != nil {
++			return ctxErr
++		}
++		m.mu.Lock()
++		stepErr := sess.stepFailureLocked(step)
++		m.mu.Unlock()
++		if stepErr != nil {
++			return stepErr
++		}
++		if cause := step.signals.cause(); cause != nil {
++			return cause
++		}
++		return emitErr
 +	}
 +	for {
 +		select {
 +		case <-ctx.Done():
 +			return result, ctx.Err()
 +		case <-m.closingCtx.Done():
++			step.signals.recordCause(errACPManagerStopped)
 +			return result, errACPManagerStopped
 +		case <-sess.notify:
 +		case <-sess.prompt.done:
@@ -1823,54 +2963,55 @@ index 0000000..81f8630
 +		sess.events, sess.queuedBytes = nil, 0
 +		failure := sess.stepFailureLocked(step)
 +		finished := sess.promptClosed()
-+		if finished && sess.prompt.err == nil {
++		var promptStopReason string
++		var promptUsage OpenAIUsage
++		var promptUsageKnown bool
++		var promptErr error
++		if finished {
++			promptStopReason, promptUsage, promptUsageKnown, promptErr = parseACPPromptOutcome(&sess.prompt)
++			if promptErr == nil && promptStopReason == "cancelled" {
++				if ctxErr := ctx.Err(); ctxErr != nil {
++					promptErr = ctxErr
++				} else {
++					promptErr = errACPPromptCancelled
++				}
++			}
++		}
++		if finished && promptErr == nil {
 +			sess.freezeLocked()
 +		}
-+		if len(sess.frozenBatch) > 0 && failure == nil && !(finished && sess.prompt.err != nil) {
++		if len(sess.frozenBatch) > 0 && failure == nil && !(finished && promptErr != nil) {
 +			step.stepActive = false
 +			result.toolCalls = sess.frozenCallsLocked()
 +		}
 +		m.mu.Unlock()
 +		for _, update := range updates {
 +			if err = emit(emitCtx, update.kind, update.text, nil); err != nil {
-+				m.mu.Lock()
-+				overflow := sess.overflowErr
-+				m.mu.Unlock()
-+				if overflow != nil {
-+					return result, overflow
-+				}
-+				return result, err
++				return result, resolveEmitErr(err)
 +			}
 +		}
 +		if failure != nil {
++			step.signals.recordCause(failure)
 +			return result, failure
 +		}
++		if finished && promptErr != nil {
++			step.signals.recordCause(promptErr)
++			return result, promptErr
++		}
 +		if result.toolCalls != nil {
-+			err = emit(ctx, "tools", "", result.toolCalls)
-+			parkRequested = err == nil
-+			return result, err
++			if err = emit(emitCtx, "tools", "", result.toolCalls); err != nil {
++				return result, resolveEmitErr(err)
++			}
++			parkRequested = true
++			return result, nil
 +		}
 +		if !finished {
 +			continue
 +		}
-+		if sess.prompt.err != nil {
-+			return result, sess.prompt.err
++		if promptUsageKnown {
++			result.usage, result.usageKnown = acpMaxUsage(result.usage, promptUsage), true
 +		}
-+		reply := sess.prompt.reply
-+		if reply.Error != nil {
-+			return result, reply.Error
-+		}
-+		var final struct {
-+			Usage      json.RawMessage `json:"usage"`
-+			StopReason string          `json:"stopReason"`
-+		}
-+		if decodeErr := json.Unmarshal(reply.Result, &final); decodeErr != nil {
-+			return result, decodeErr
-+		}
-+		if usage, ok := parseACPUsage(final.Usage); ok {
-+			result.usage, result.usageKnown = acpMaxUsage(result.usage, usage), true
-+		}
-+		result.stopReason = final.StopReason
++		result.stopReason = promptStopReason
 +		return result, nil
 +	}
 +}
@@ -1904,10 +3045,17 @@ index 0000000..81f8630
 +					m.stopParkTimerLocked(w)
 +					w.leaseGen++
 +					w.state = acpWorkerActive
++					if request.account != nil {
++						w.lastAccountID = request.account.ID
++					} else {
++						w.lastAccountID = 0
++					}
++					w.lastResponseID = request.requestID
 +					s.step, s.prefixHash = step, request.prefixHash
 +					previous := s.frozenBatch
 +					s.frozenBatch = nil
 +					s.armBatchTimerLocked(m)
++					step.signals.touch(time.Now())
 +					m.mu.Unlock()
 +					return w, s, previous, "", nil
 +				}
@@ -1997,6 +3145,13 @@ index 0000000..81f8630
 +		worker.state, worker.session = acpWorkerActive, s
 +		worker.leaseGen++
 +		worker.models[request.model] = request.card
++		if request.account != nil {
++			worker.lastAccountID = request.account.ID
++		} else {
++			worker.lastAccountID = 0
++		}
++		worker.lastResponseID = request.requestID
++		step.signals.touch(time.Now())
 +		m.signalAvailLocked()
 +		m.mu.Unlock()
 +		return worker, s, nil, catalog, nil
@@ -2024,7 +3179,13 @@ index 0000000..81f8630
 +
 +func (m *mistralACPManager) startColdStep(ctx context.Context, worker *acpWorker, sess *acpSession, step *acpStep, system string) (retErr error) {
 +	request := step.turn
-+	setupCtx, cancelSetup := context.WithCancel(ctx)
++	var setupCtx context.Context
++	var cancelSetup context.CancelFunc
++	if m.idleTimeout > 0 {
++		setupCtx, cancelSetup = context.WithTimeout(ctx, m.idleTimeout)
++	} else {
++		setupCtx, cancelSetup = context.WithCancel(ctx)
++	}
 +	defer cancelSetup()
 +	stopClosing := context.AfterFunc(m.closingCtx, cancelSetup)
 +	defer stopClosing()
@@ -2034,6 +3195,14 @@ index 0000000..81f8630
 +		m.mu.Unlock()
 +		if failure != nil && ctx.Err() == nil {
 +			retErr = failure
++		}
++		if retErr != nil {
++			if ctx.Err() == nil && m.isClosing() {
++				retErr = errACPManagerStopped
++			} else if errors.Is(retErr, context.DeadlineExceeded) && ctx.Err() == nil && !errors.Is(retErr, errACPIdleTimeout) {
++				retErr = fmt.Errorf("%w: %w", errACPIdleTimeout, retErr)
++			}
++			step.signals.recordCause(retErr)
 +		}
 +	}()
 +	var sampling strings.Builder
@@ -2187,7 +3356,7 @@ index 0000000..81f8630
 +		return true, nil
 +	}
 +	m.mu.Lock()
-+	stop := sess.stopForClose()
++	stop := sess.stopForClose(nil)
 +	id, retire := sess.id, sess.retire || sess.id == ""
 +	cancelID := sess.claimPromptCancelLocked()
 +	var promptDone <-chan struct{}
@@ -2222,6 +3391,9 @@ index 0000000..81f8630
 +func (m *mistralACPManager) finishStep(ctx context.Context, worker *acpWorker, sess *acpSession, step *acpStep, result *acpTurnResult, err *error, park bool) {
 +	defer step.cancelUpstream()
 +	defer step.cancelEmit()
++	if *err != nil {
++		step.signals.recordCause(*err)
++	}
 +	m.mu.Lock()
 +	step.stepActive = false
 +	if step.inFlight > 0 {
@@ -2254,6 +3426,9 @@ index 0000000..81f8630
 +	}
 +	if timedOut {
 +		*err = errors.Join(*err, errACPDrainTimeout)
++	}
++	if *err != nil {
++		step.signals.recordCause(*err)
 +	}
 +	if park && *err == nil && !sess.closed && !sess.promptClosed() && !worker.closed && !m.isClosing() && ctx.Err() == nil {
 +		worker.leaseGen++
@@ -2292,7 +3467,7 @@ index 0000000..81f8630
 +		case <-ctx.Done():
 +			return ctx.Err()
 +		case <-w.ctx.Done():
-+			return errACPWorkerStopped
++			return w.closeCause(m)
 +		}
 +	}
 +	_, call := w.rpc(m)
@@ -2329,7 +3504,7 @@ index 0000000..81f8630
 +		for _, worker := range m.workers {
 +			switch worker.state {
 +			case acpWorkerActive:
-+				if stop := worker.session.stopForClose(); stop != nil {
++				if stop := worker.session.stopForClose(errACPManagerStopped); stop != nil {
 +					stops = append(stops, stop)
 +				}
 +			case acpWorkerParked, acpWorkerIdle:
@@ -2386,13 +3561,16 @@ index 0000000..81f8630
 +		if step.failure == nil {
 +			step.failure = errors.New("Mistral ACP exceeded upstream attempt limit")
 +		}
++		step.signals.recordCause(step.failure)
 +		s.signalLocked()
 +		m.mu.Unlock()
 +		step.cancelUpstream()
++		step.cancelEmit()
 +		return 0, false
 +	}
 +	step.attempts = append(step.attempts, attempt)
 +	step.inFlight++
++	step.signals.touch(time.Now())
 +	m.mu.Unlock()
 +	return index, true
 +}
@@ -2410,8 +3588,11 @@ index 0000000..81f8630
 +			close(step.drainDone)
 +		}
 +	}
-+	if err != nil && (index >= 0 || step.stepActive) && step.failure == nil {
-+		step.failure = err
++	if err != nil && (index >= 0 || step.stepActive) {
++		if step.failure == nil {
++			step.failure = err
++		}
++		step.signals.recordCause(step.failure)
 +	}
 +	cancel := err != nil && step.stepActive
 +	if cancel {
@@ -2420,6 +3601,7 @@ index 0000000..81f8630
 +	m.mu.Unlock()
 +	if cancel {
 +		step.cancelUpstream()
++		step.cancelEmit()
 +	}
 +}
 +

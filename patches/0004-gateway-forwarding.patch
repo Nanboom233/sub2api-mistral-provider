@@ -1,8 +1,8 @@
 diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
-index 6609716..7dd40cb 100644
+index 5a9bcbc..2c1b13d 100644
 --- a/backend/internal/handler/openai_gateway_handler.go
 +++ b/backend/internal/handler/openai_gateway_handler.go
-@@ -3293,7 +3293,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3335,7 +3335,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  	subscription, _ := middleware2.GetSubscriptionFromContext(c)
  	requestPlatform := openAICompatibleRequestPlatform(ctx, apiKey)
  	requiredTransport := service.OpenAIUpstreamTransportResponsesWebsocketV2Ingress
@@ -12,10 +12,10 @@ index 6609716..7dd40cb 100644
  	}
  	if err := h.billingCacheService.CheckBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
-index e8aed78..e004bbe 100644
+index 1076d8a..675e417 100644
 --- a/backend/internal/service/account_test_service.go
 +++ b/backend/internal/service/account_test_service.go
-@@ -432,6 +432,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
+@@ -448,6 +448,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
  	if account.IsOllamaCloud() {
  		return s.testOllamaCloudAccountConnection(c, account, modelID, prompt)
  	}
@@ -27,10 +27,10 @@ index e8aed78..e004bbe 100644
  	if account.RoutesProtocolByInbound() {
 diff --git a/backend/internal/service/mistral_acp.go b/backend/internal/service/mistral_acp.go
 new file mode 100644
-index 0000000..7f4be10
+index 0000000..6408a33
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp.go
-@@ -0,0 +1,1149 @@
+@@ -0,0 +1,1373 @@
 +package service
 +
 +import (
@@ -49,8 +49,10 @@ index 0000000..7f4be10
 +	"strconv"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"time"
 +
++	"github.com/Wei-Shaw/sub2api/internal/config"
 +	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 +	"github.com/Wei-Shaw/sub2api/internal/pkg/sysutil"
 +	"github.com/gin-gonic/gin"
@@ -65,10 +67,28 @@ index 0000000..7f4be10
 +)
 +
 +var (
-+	mistralHistoryTagPattern      = regexp.MustCompile(`(?i)<(/?)(message|conversation_history|tool_calls)\b`)
++	mistralHistoryTagPattern      = regexp.MustCompile(`(?i)<(/?)(message|conversation_history|tool_calls|historical_tool_call|arguments)\b`)
 +	errMistralStreamInterrupted   = errors.New("Mistral ACP stream interrupted")
 +	errMistralRequiredToolMissing = errors.New("Mistral turn ended without the required tool call")
 +)
++
++func mistralACPKeepaliveInterval(cfg *config.Config, idleInterval time.Duration) time.Duration {
++	seconds := 10
++	if cfg != nil {
++		seconds = cfg.Gateway.StreamKeepaliveInterval
++	}
++	if seconds <= 0 {
++		return 0
++	}
++	cadence := time.Duration(seconds) * time.Second
++	if idleInterval > 0 && cadence > idleInterval/2 {
++		cadence = idleInterval / 2
++		if cadence <= 0 {
++			cadence = 1
++		}
++	}
++	return cadence
++}
 +
 +// mistralModelMetadata returns the synced upstream metadata for model, if the
 +// admin has synced the account's model catalog.
@@ -228,7 +248,9 @@ index 0000000..7f4be10
 +		rt.ready, rt.cancel = done, cancel
 +		rt.result = func() (*mistralACPManager, error) { return mgr, err }
 +		go func() {
-+			mgr, err = newMistralACPManager(runtimeCtx, mistralACPRootDir(s.cfg), sysutil.MemoryLimitBytes(), s.httpUpstream)
++			idleInterval := anthropicNativeStreamInterval(s.cfg)
++			keepaliveInterval := mistralACPKeepaliveInterval(s.cfg, idleInterval)
++			mgr, err = newMistralACPManager(runtimeCtx, mistralACPRootDir(s.cfg), sysutil.MemoryLimitBytes(), s.httpUpstream, idleInterval, keepaliveInterval)
 +			rt.mu.Lock()
 +			if rt.closed && mgr != nil {
 +				rt.mu.Unlock()
@@ -510,6 +532,8 @@ index 0000000..7f4be10
 +		if historyCount == 1 && singleUser != nil {
 +			text = *singleUser
 +		} else {
++			group := acpToolGroup(turn.requestID)
++			wireByCaller := acpWireToolNames(turn.tools, acpMaxMCPToolName-len(group)-1)
 +			var b strings.Builder
 +			b.WriteString("<conversation_history>\n")
 +			for _, message := range messages {
@@ -523,8 +547,36 @@ index 0000000..7f4be10
 +					fmt.Fprintf(&b, " tool_call_id=%q", message.ToolCallID)
 +				}
 +				b.WriteString(">\n" + escapeMistralHistoryTags(content))
-+				if calls, _, _ := normalizeMistralToolCalls(message.ToolCalls); calls != nil {
-+					b.WriteString("\n<tool_calls>" + escapeMistralHistoryTags(string(message.ToolCalls)) + "</tool_calls>")
++				if rawCalls, canonicalCalls, callsOK := normalizeMistralToolCalls(message.ToolCalls); rawCalls != nil {
++					if callsOK && len(canonicalCalls) > 0 {
++						for _, record := range canonicalCalls {
++							if wire, ok := wireByCaller[record.name]; ok {
++								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q><arguments>%s</arguments></historical_tool_call>",
++									"tools."+group+"."+wire, record.id, escapeMistralHistoryTags(string(record.arguments)))
++							} else {
++								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q unavailable=\"true\"><arguments>%s</arguments></historical_tool_call>",
++									record.name, record.id, escapeMistralHistoryTags(string(record.arguments)))
++							}
++						}
++					} else {
++						for _, raw := range rawCalls {
++							id := strings.TrimSpace(mistralJSONText(raw.ID))
++							name := strings.TrimSpace(raw.Function.Name)
++							args := string(bytes.TrimSpace(raw.Function.Arguments))
++							if len(args) > 0 && args[0] == '"' {
++								if decoded := mistralJSONText(raw.Function.Arguments); decoded != "" {
++									args = decoded
++								}
++							}
++							if wire, ok := wireByCaller[name]; ok {
++								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q><arguments>%s</arguments></historical_tool_call>",
++									"tools."+group+"."+wire, id, escapeMistralHistoryTags(args))
++							} else {
++								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q unavailable=\"true\"><arguments>%s</arguments></historical_tool_call>",
++									name, id, escapeMistralHistoryTags(args))
++							}
++						}
++					}
 +				}
 +				b.WriteString("\n</message>\n")
 +			}
@@ -784,6 +836,132 @@ index 0000000..7f4be10
 +	return "stop"
 +}
 +
++// acpStreamWriter coordinates serialized SSE frame writes, activity-gated
++// keepalive comments, and non-blocking terminal pipe closure.
++type acpStreamWriter struct {
++	writeMu           sync.Mutex
++	pw                *io.PipeWriter
++	signals           *acpTurnSignals
++	idleInterval      time.Duration
++	keepaliveInterval time.Duration
++	started           atomic.Bool
++	closed            atomic.Bool
++	closeOnce         sync.Once
++	keepaliveMu       sync.Mutex
++	cancelKeepalive   context.CancelFunc
++	keepaliveDone     chan struct{}
++}
++
++func newACPStreamWriter(pw *io.PipeWriter, signals *acpTurnSignals, idleInterval, keepaliveInterval time.Duration) *acpStreamWriter {
++	return &acpStreamWriter{
++		pw:                pw,
++		signals:           signals,
++		idleInterval:      idleInterval,
++		keepaliveInterval: keepaliveInterval,
++	}
++}
++
++func (w *acpStreamWriter) writeFrame(frame []byte) error {
++	w.writeMu.Lock()
++	defer w.writeMu.Unlock()
++	if w.closed.Load() {
++		return io.ErrClosedPipe
++	}
++	_, err := w.pw.Write(frame)
++	return err
++}
++
++func (w *acpStreamWriter) markStarted() {
++	if !w.started.CompareAndSwap(false, true) {
++		return
++	}
++	if w.keepaliveInterval <= 0 || w.closed.Load() {
++		return
++	}
++	w.keepaliveMu.Lock()
++	if w.closed.Load() {
++		w.keepaliveMu.Unlock()
++		return
++	}
++	kaCtx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	w.cancelKeepalive = cancel
++	w.keepaliveDone = done
++	w.keepaliveMu.Unlock()
++
++	go func() {
++		defer close(done)
++		ticker := time.NewTicker(w.keepaliveInterval)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-kaCtx.Done():
++				return
++			case <-ticker.C:
++				if w.closed.Load() {
++					return
++				}
++				if w.idleInterval > 0 {
++					last := w.signals.lastActivityTime()
++					if !last.IsZero() && time.Since(last) >= w.idleInterval {
++						continue
++					}
++				}
++				if err := w.writeFrame([]byte(": keepalive\n\n")); err != nil {
++					return
++				}
++			}
++		}
++	}()
++}
++
++func (w *acpStreamWriter) stopKeepalive() {
++	w.keepaliveMu.Lock()
++	cancel := w.cancelKeepalive
++	w.keepaliveMu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
++}
++
++func (w *acpStreamWriter) waitKeepalive() {
++	w.stopKeepalive()
++	w.keepaliveMu.Lock()
++	done := w.keepaliveDone
++	w.keepaliveMu.Unlock()
++	if done != nil {
++		<-done
++	}
++}
++
++func (w *acpStreamWriter) abort(err error) {
++	w.closed.Store(true)
++	w.stopKeepalive()
++	w.closeOnce.Do(func() {
++		_ = w.pw.CloseWithError(err)
++	})
++}
++
++func (w *acpStreamWriter) finishSuccess(finalFrames ...[]byte) error {
++	w.waitKeepalive()
++	w.writeMu.Lock()
++	defer w.writeMu.Unlock()
++	if w.closed.Load() {
++		return io.ErrClosedPipe
++	}
++	var writeErr error
++	for _, frame := range finalFrames {
++		if _, writeErr = w.pw.Write(frame); writeErr != nil {
++			break
++		}
++	}
++	w.closed.Store(true)
++	w.closeOnce.Do(func() {
++		_ = w.pw.CloseWithError(writeErr)
++	})
++	return writeErr
++}
++
 +func (s *OpenAIGatewayService) forwardViaMistralACP(ctx context.Context, account *Account, state *mistralRequestState, req *mistralChatRequest, bodyLen int, targetURL, bearerToken string, stream bool, preparedHeaders http.Header) (*http.Response, *mistralUpstreamError, error) {
 +	turn, err := s.buildMistralACPTurn(ctx, account, req, bodyLen)
 +	if err != nil {
@@ -808,8 +986,10 @@ index 0000000..7f4be10
 +	}
 +	account.ApplyHeaderOverrides(ctx, turn.headers)
 +	turn.configHash = mistralACPConfigHash(turn)
++	signals := newACPTurnSignals()
++	turn.signals = signals
 +	started := state.started
-+	var writer *io.PipeWriter
++	var streamWriter *acpStreamWriter
 +	var ready chan error
 +	produce := func(turnCtx context.Context, turn *acpTurn) ([]byte, error) {
 +		requireTool := turn.toolChoice != ""
@@ -820,6 +1000,13 @@ index 0000000..7f4be10
 +				ready = nil
 +			}
 +		}
++		defer func() {
++			if stream && streamWriter != nil {
++				streamWriter.abort(errMistralStreamInterrupted)
++				streamWriter.waitKeepalive()
++				sendReady(errMistralStreamInterrupted)
++			}
++		}()
 +		recordFirst := func() {
 +			if first {
 +				state.recordFirstToken(int(time.Since(started).Milliseconds()))
@@ -830,35 +1017,52 @@ index 0000000..7f4be10
 +		var toolSeen bool
 +		var pending []map[string]any
 +		var pendingBytes int
-+		writeSSE := func(value any) error {
++		encodeSSE := func(value any) ([]byte, error) {
 +			raw, err := json.Marshal(value)
-+			if err == nil {
-+				_, err = fmt.Fprintf(writer, "data: %s\n\n", raw)
++			if err != nil {
++				return nil, err
 +			}
-+			return err
++			frame := make([]byte, 0, len(raw)+8)
++			frame = append(frame, "data: "...)
++			frame = append(frame, raw...)
++			frame = append(frame, '\n', '\n')
++			return frame, nil
 +		}
 +		writeDelta := func(emitCtx context.Context, delta map[string]any) error {
 +			recordFirst()
 +			sendReady(nil)
++			frame, err := encodeSSE(mistralChatEnvelope(turn.requestID, "chat.completion.chunk", started.Unix(), turn.model, map[string]any{"index": 0, "delta": delta, "finish_reason": nil}, nil))
++			if err != nil {
++				return err
++			}
 +			stop := context.AfterFunc(emitCtx, func() {
-+				// Report caller cancellation as such; internal aborts are interruptions.
-+				err := errMistralStreamInterrupted
-+				if ctx.Err() != nil {
-+					err = emitCtx.Err()
++				var abortErr error
++				switch {
++				case ctx.Err() != nil:
++					abortErr = ctx.Err()
++				case turnCtx.Err() != nil:
++					abortErr = turnCtx.Err()
++				case signals.cause() != nil:
++					abortErr = mistralSafeTurnError(account, signals.cause())
++				default:
++					abortErr = errMistralStreamInterrupted
 +				}
-+				writer.CloseWithError(err)
++				streamWriter.abort(abortErr)
 +			})
 +			defer stop()
-+			return writeSSE(mistralChatEnvelope(turn.requestID, "chat.completion.chunk", started.Unix(), turn.model, map[string]any{"index": 0, "delta": delta, "finish_reason": nil}, nil))
++			if err := streamWriter.writeFrame(frame); err != nil {
++				return err
++			}
++			streamWriter.markStarted()
++			return nil
 +		}
 +		// Write turn output as Chat Completions SSE chunks, or collect it for a
 +		// non-stream reply. With a required tool, withhold text until a tool
 +		// call arrives.
 +		emit := func(emitCtx context.Context, kind, chunk string, calls []acpToolCall) error {
 +			if kind == "resumed" {
-+				// The previous step already satisfied tool_choice. Do not commit
-+				// output here so that a 402 fallback is still possible.
-+				toolSeen = true
++				// Do not commit output here so that a 402 fallback is still possible,
++				// and enforce per-request tool_choice=required/forced on resumed turns.
 +				return nil
 +			}
 +			withheld := requireTool && !toolSeen && (kind == "text" || kind == "reasoning")
@@ -916,13 +1120,26 @@ index 0000000..7f4be10
 +			state.retry, state.walletFallback = true, true
 +		}
 +		state.mu.Unlock()
-+		fields := []zap.Field{zap.Int64("account_id", account.ID), zap.String("model", turn.model), zap.String("request_id", result.requestID),
-+			zap.String("stop_reason", result.stopReason), zap.Int("attempts", len(result.attempts)), zap.Int64("duration_ms", time.Since(started).Milliseconds())}
++		fields := []zap.Field{
++			zap.Int64("account_id", account.ID),
++			zap.String("model", turn.model),
++			zap.String("response_id", turn.requestID),
++			zap.String("request_id", result.requestID),
++			zap.String("stop_reason", result.stopReason),
++			zap.Int("attempts", len(result.attempts)),
++			zap.Int("bridge_activations", result.bridgeActivations),
++			zap.Int("corrective_hints", result.correctiveHints),
++			zap.Int64("duration_ms", time.Since(started).Milliseconds()),
++		}
 +		if turnErr != nil {
 +			safeErr := mistralSafeTurnError(account, turnErr)
-+			logger.L().Warn("Mistral ACP turn failed", append(fields, zap.Error(safeErr))...)
++			logFn := logger.L().Warn
++			if errors.Is(turnCtx.Err(), context.Canceled) {
++				logFn = logger.L().Debug
++			}
++			logFn("Mistral ACP turn failed", append(fields, zap.Error(safeErr))...)
 +			if stream {
-+				writer.CloseWithError(safeErr)
++				streamWriter.abort(safeErr)
 +				sendReady(turnErr)
 +			}
 +			return nil, turnErr
@@ -947,11 +1164,12 @@ index 0000000..7f4be10
 +		}
 +		if stream {
 +			sendReady(nil)
-+			writeErr := writeSSE(mistralChatEnvelope(turn.requestID, "chat.completion.chunk", started.Unix(), turn.model, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}, usage))
-+			if writeErr == nil {
-+				_, writeErr = io.WriteString(writer, "data: [DONE]\n\n")
++			finishFrame, writeErr := encodeSSE(mistralChatEnvelope(turn.requestID, "chat.completion.chunk", started.Unix(), turn.model, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}, usage))
++			if writeErr != nil {
++				streamWriter.abort(writeErr)
++				return nil, writeErr
 +			}
-+			writer.CloseWithError(writeErr)
++			writeErr = streamWriter.finishSuccess(finishFrame, []byte("data: [DONE]\n\n"))
 +			return nil, writeErr
 +		}
 +		message := map[string]any{"role": "assistant", "content": text.String()}
@@ -975,7 +1193,7 @@ index 0000000..7f4be10
 +	}
 +	turnCtx, cancel := context.WithCancel(ctx)
 +	reader, pw := io.Pipe()
-+	writer = pw
++	streamWriter = newACPStreamWriter(pw, signals, manager.idleTimeout, manager.keepaliveInterval)
 +	ready = make(chan error, 1)
 +	startedStream := ready
 +	done := make(chan struct{})
@@ -1065,23 +1283,29 @@ index 0000000..7f4be10
 +	return nil, nil, mistralSafeTurnError(account, firstErr)
 +}
 +
-+// mistralSafeTurnError keeps sentinel errors intact and redacts all others.
-+func mistralSafeTurnError(account *Account, err error) error {
-+	switch {
-+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-+		return ctxErrorOf(err)
-+	case errors.Is(err, errACPBusy), errors.Is(err, errMistralRequiredToolMissing), errors.Is(err, errMistralStreamInterrupted),
-+		errors.Is(err, errACPUpstreamTruncated), errors.Is(err, errACPEgressAborted):
-+		return err
-+	}
-+	return errors.New(firstNonEmpty(redactMistralText(account, err.Error()), "Mistral ACP turn failed"))
++type mistralRedactedError struct {
++	safe  string
++	cause error
 +}
 +
-+func ctxErrorOf(err error) error {
-+	if errors.Is(err, context.DeadlineExceeded) {
-+		return context.DeadlineExceeded
++func (e *mistralRedactedError) Error() string { return e.safe }
++func (e *mistralRedactedError) Unwrap() error { return e.cause }
++
++// mistralSafeTurnError keeps plain sentinel errors intact and wraps all other
++// errors with redacted message text while preserving their cause chain.
++func mistralSafeTurnError(account *Account, err error) error {
++	if err == nil {
++		return nil
 +	}
-+	return context.Canceled
++	switch err {
++	case context.Canceled, context.DeadlineExceeded,
++		errACPBusy, errMistralRequiredToolMissing, errMistralStreamInterrupted,
++		errACPUpstreamTruncated, errACPEgressAborted,
++		errACPIdleTimeout, errACPUpstreamIdleTimeout, errACPPromptCancelled:
++		return err
++	}
++	safe := firstNonEmpty(redactMistralText(account, err.Error()), "Mistral ACP turn failed")
++	return &mistralRedactedError{safe: safe, cause: err}
 +}
 +
 +// finalizeMistralForward folds measured ACP usage, upstream ids, and
@@ -1182,10 +1406,10 @@ index 0000000..7f4be10
 +}
 diff --git a/backend/internal/service/mistral_http.go b/backend/internal/service/mistral_http.go
 new file mode 100644
-index 0000000..9a4567e
+index 0000000..1332006
 --- /dev/null
 +++ b/backend/internal/service/mistral_http.go
-@@ -0,0 +1,1235 @@
+@@ -0,0 +1,1240 @@
 +package service
 +
 +import (
@@ -2117,8 +2341,13 @@ index 0000000..9a4567e
 +			data = append(data, bytes.TrimSpace(payload)...)
 +		}
 +	}
-+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
++	if len(data) == 0 {
 +		n.pending.Write(frame)
++		return nil
++	}
++	if bytes.Equal(data, []byte("[DONE]")) {
++		n.pending.Write(frame)
++		n.terminal = io.EOF
 +		return nil
 +	}
 +	payload, changed, err := n.normalize(data)
@@ -2422,10 +2651,10 @@ index 0000000..9a4567e
 +
 +func (b *mistralChatResponsesBody) Close() error { return b.source.Close() }
 diff --git a/backend/internal/service/openai_gateway_cc_pipeline.go b/backend/internal/service/openai_gateway_cc_pipeline.go
-index 889d504..f62c129 100644
+index 4e5eb63..e59875f 100644
 --- a/backend/internal/service/openai_gateway_cc_pipeline.go
 +++ b/backend/internal/service/openai_gateway_cc_pipeline.go
-@@ -229,6 +229,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
+@@ -238,6 +238,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
  	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
  		return nil, err
  	}
@@ -2436,7 +2665,7 @@ index 889d504..f62c129 100644
  	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
  	releaseUpstreamCtx()
 diff --git a/backend/internal/service/openai_gateway_chat_completions.go b/backend/internal/service/openai_gateway_chat_completions.go
-index 3eaac1c..1eb3f40 100644
+index e442183..cd9f8aa 100644
 --- a/backend/internal/service/openai_gateway_chat_completions.go
 +++ b/backend/internal/service/openai_gateway_chat_completions.go
 @@ -95,7 +95,12 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
@@ -2454,7 +2683,7 @@ index 3eaac1c..1eb3f40 100644
  }
  
 diff --git a/backend/internal/service/openai_gateway_forward.go b/backend/internal/service/openai_gateway_forward.go
-index c847861..f32ec8f 100644
+index 65450a4..b4948c6 100644
 --- a/backend/internal/service/openai_gateway_forward.go
 +++ b/backend/internal/service/openai_gateway_forward.go
 @@ -20,10 +20,19 @@ import (
@@ -2479,7 +2708,7 @@ index c847861..f32ec8f 100644
  	ClearActualOpenAIUpstreamEndpoint(c)
  	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 diff --git a/backend/internal/service/openai_gateway_messages.go b/backend/internal/service/openai_gateway_messages.go
-index 899c840..a93239b 100644
+index 2a3906d..20d86b9 100644
 --- a/backend/internal/service/openai_gateway_messages.go
 +++ b/backend/internal/service/openai_gateway_messages.go
 @@ -32,7 +32,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
@@ -2497,7 +2726,7 @@ index 899c840..a93239b 100644
  	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
  	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
 diff --git a/backend/internal/service/openai_gateway_service.go b/backend/internal/service/openai_gateway_service.go
-index f311e50..cbb5404 100644
+index 5e90b31..6cc94d3 100644
 --- a/backend/internal/service/openai_gateway_service.go
 +++ b/backend/internal/service/openai_gateway_service.go
 @@ -465,6 +465,7 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
@@ -2508,7 +2737,7 @@ index f311e50..cbb5404 100644
  	accountRepo           AccountRepository
  	usageLogRepo          UsageLogRepository
  	usageBillingRepo      UsageBillingRepository
-@@ -754,6 +755,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
+@@ -755,6 +756,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
  		return
  	}
  	s.openaiCompatSessionResponses.Close()
@@ -2544,7 +2773,7 @@ index 19f2bc0..12327b9 100644
  	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
  }
 diff --git a/backend/internal/service/openai_ws_forwarder_ingress.go b/backend/internal/service/openai_ws_forwarder_ingress.go
-index dcb1e17..eab3657 100644
+index cd1e8cb..7273d72 100644
 --- a/backend/internal/service/openai_ws_forwarder_ingress.go
 +++ b/backend/internal/service/openai_ws_forwarder_ingress.go
 @@ -116,7 +116,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
@@ -2557,10 +2786,10 @@ index dcb1e17..eab3657 100644
  	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
  	ingressMode := OpenAIWSIngressModeCtxPool
 diff --git a/backend/internal/service/openai_ws_http_bridge.go b/backend/internal/service/openai_ws_http_bridge.go
-index 9e4f79d..579650b 100644
+index 5d082a0..8499809 100644
 --- a/backend/internal/service/openai_ws_http_bridge.go
 +++ b/backend/internal/service/openai_ws_http_bridge.go
-@@ -463,7 +463,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
+@@ -465,7 +465,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
  	turn int,
  	replayCollector *openAIWSToolCallReplayCollector,
  	writeClientMessage func([]byte) error,
@@ -2569,7 +2798,7 @@ index 9e4f79d..579650b 100644
  	if s == nil {
  		return nil, errors.New("service is nil")
  	}
-@@ -610,13 +610,25 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
+@@ -612,13 +612,25 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
  
  	turnStart := time.Now()
  	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
@@ -2599,7 +2828,7 @@ index 9e4f79d..579650b 100644
  		if err != nil {
  			if turn == 1 {
  				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
-@@ -645,7 +657,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
+@@ -649,7 +661,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
  		if retryErr != nil {
  			return nil, fmt.Errorf("normalize websocket http bridge rejected field retry: %w", retryErr)
  		}

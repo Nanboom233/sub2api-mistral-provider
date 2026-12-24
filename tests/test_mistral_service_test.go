@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -23,6 +24,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitor"
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorrequesttemplate"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -1349,4 +1351,144 @@ func TestMistralPartialBillingObservations(t *testing.T) {
 			require.Equal(t, want, deriveQuotaCheckResult(snap, "quota", time.Now()).Status)
 		})
 	}
+}
+
+type mistralOpenAfterDoneReader struct {
+	chunks         []string
+	idx            int
+	readsAfterDone atomic.Int32
+	closes         atomic.Int32
+}
+
+func (r *mistralOpenAfterDoneReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.chunks) {
+		r.readsAfterDone.Add(1)
+		return 0, errors.New("unexpected upstream read after [DONE]")
+	}
+	n := copy(p, r.chunks[r.idx])
+	r.chunks[r.idx] = r.chunks[r.idx][n:]
+	if len(r.chunks[r.idx]) == 0 {
+		r.idx++
+	}
+	return n, nil
+}
+
+func (r *mistralOpenAfterDoneReader) Close() error {
+	r.closes.Add(1)
+	return nil
+}
+
+func TestMistralNormalizerDoneImmediateSettlement(t *testing.T) {
+	src := &mistralOpenAfterDoneReader{
+		chunks: []string{
+			"data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"hmm\"}]},{\"type\":\"text\",\"text\":\"hi\"}]}}]}\n\n",
+			"data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n",
+			"data: [DONE]\n\n",
+		},
+	}
+	norm := newMistralCCResponseNormalizer(src, true, nil, nil)
+	var out bytes.Buffer
+	small := make([]byte, 7)
+	for {
+		n, err := norm.Read(small)
+		if n > 0 {
+			out.Write(small[:n])
+		}
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+	}
+	require.Zero(t, src.readsAfterDone.Load(), "must settle on [DONE] without reading an open socket again")
+	require.Contains(t, out.String(), `"reasoning_content":"hmm"`)
+	require.Contains(t, out.String(), `"content":"hi"`)
+	require.Contains(t, out.String(), `"prompt_tokens":12`)
+	require.Contains(t, out.String(), `"completion_tokens":4`)
+	require.True(t, strings.HasSuffix(out.String(), "data: [DONE]\n\n"))
+
+	// Idempotent Close closes the underlying source exactly once.
+	require.NoError(t, norm.Close())
+	require.NoError(t, norm.Close())
+	require.Equal(t, int32(1), src.closes.Load())
+
+	// Pre-marker cancellation preserves errors.Is(err, context.Canceled) without swallowing it as EOF.
+	canceled := newMistralCCResponseNormalizer(io.NopCloser(io.MultiReader(
+		strings.NewReader("data: {\"id\":\"cmpl-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part\"}}]}\n\n"),
+		iotest.ErrReader(context.Canceled),
+	)), true, nil, nil)
+	_, err := io.ReadAll(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestMistralDownstreamConsumersKeepaliveSafety(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.StreamDataIntervalTimeout = 1
+	svc := &OpenAIGatewayService{cfg: cfg}
+	account := mistralSvcAccount(mistralModeVibeACP, nil)
+
+	newKeepaliveStream := func() *http.Response {
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			_, _ = io.WriteString(pw, "data: {\"id\":\"cmpl-ka\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"mistral-small-latest\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n")
+			for range 3 {
+				time.Sleep(400 * time.Millisecond)
+				_, _ = io.WriteString(pw, ": keepalive\n\n")
+			}
+			_, _ = io.WriteString(pw, "data: {\"id\":\"cmpl-ka\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"mistral-small-latest\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n")
+			_, _ = io.WriteString(pw, "data: {\"id\":\"cmpl-ka\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"mistral-small-latest\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":5,\"total_tokens\":14}}\n\n")
+			_, _ = io.WriteString(pw, "data: [DONE]\n\n")
+		}()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req-ka"}},
+			Body:       pr,
+		}
+	}
+
+	// 1. Raw Chat path with silent-refusal detector enabled stays alive across >1s gap via keepalives.
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	rawRes, err := svc.streamRawChatCompletions(c, newKeepaliveStream(), account, "mistral-small-latest", "mistral-small-latest", "mistral-small-latest", nil, nil, time.Now(), openAISilentRefusalMinRequestBodyBytes+1)
+	require.NoError(t, err)
+	require.NotNil(t, rawRes)
+	require.Equal(t, OpenAIUsage{InputTokens: 9, OutputTokens: 5}, rawRes.Usage)
+	require.Contains(t, rec.Body.String(), ": keepalive")
+	require.Contains(t, rec.Body.String(), "data: [DONE]")
+
+	// 2. Responses and Messages fallback paths share scanCCStream: keepalives reset pump and are dropped cleanly.
+	var textBuf strings.Builder
+	cScan := mistralSvcContext("")
+	st := svc.scanCCStream(cScan, newKeepaliveStream(), account, "mistral-small-latest", "test-keepalive", "req-ka", time.Now(), func(chunk *apicompat.ChatCompletionsChunk) {
+		for _, ch := range chunk.Choices {
+			if ch.Delta.Content != nil {
+				textBuf.WriteString(*ch.Delta.Content)
+			}
+		}
+	})
+	require.NoError(t, st.Err)
+	require.True(t, st.SawDone)
+	require.Equal(t, "Hello", textBuf.String())
+	require.Equal(t, OpenAIUsage{InputTokens: 9, OutputTokens: 5}, st.Usage)
+
+	// 3. Mistral WebSocket HTTP bridge drops keepalive comments without emitting bogus events.
+	wsStream := "data: {\"id\":\"cmpl-ws\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"mistral-small-latest\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n" +
+		": keepalive\n\n" +
+		": keepalive\n\n" +
+		"data: {\"id\":\"cmpl-ws\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"mistral-small-latest\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"cmpl-ws\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"mistral-small-latest\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":5,\"total_tokens\":14}}\n\n" +
+		"data: [DONE]\n\n"
+	wsBody := &mistralChatResponsesBody{
+		source:  io.NopCloser(strings.NewReader(wsStream)),
+		reader:  newBoundedSSELineReader(strings.NewReader(wsStream), cfg),
+		state:   apicompat.NewChatCompletionsToResponsesStreamState("mistral-small-latest"),
+		account: account,
+	}
+	wsOut, err := io.ReadAll(wsBody)
+	require.NoError(t, err)
+	require.Contains(t, string(wsOut), "response.output_text.delta")
+	require.Contains(t, string(wsOut), "response.completed")
+	require.NotContains(t, string(wsOut), ": keepalive")
 }
