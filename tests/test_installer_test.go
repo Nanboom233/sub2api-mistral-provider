@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"debug/elf"
@@ -22,7 +23,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestMain(m *testing.M) {
@@ -436,6 +440,300 @@ func TestRequestReadyRejectsRedirect(t *testing.T) {
 	if err == nil || hits.Load() != 1 || redirectedHits.Load() != 0 {
 		t.Fatal(err, hits.Load(), redirectedHits.Load())
 	}
+}
+
+func startRawHTTPServer(t *testing.T, handler func(net.Conn)) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go handler(conn)
+		}
+	}()
+	return listener.Addr().String()
+}
+
+func discardHTTPRequest(conn net.Conn) {
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil || line == "\r\n" || line == "\n" {
+			return
+		}
+	}
+}
+
+func TestRequestReady(t *testing.T) {
+	cases := []struct {
+		name      string
+		path      string
+		response  string
+		wantError bool
+	}{
+		{"health-ok", "/health", "HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}", false},
+		{"health-not-ok", "/health", "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"starting\"}", true},
+		{"setup-ready", "/setup/status", "HTTP/1.0 200 OK\r\nContent-Length: 30\r\n\r\n{\"data\":{\"needs_setup\":false}}", false},
+		{"setup-incomplete", "/setup/status", "HTTP/1.0 200 OK\r\n\r\n{\"data\":{\"needs_setup\":true}}", true},
+		{"setup-missing-field", "/setup/status", "HTTP/1.0 200 OK\r\n\r\n{}", true},
+		{"non-200", "/health", "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"ok\"}", true},
+		{"eof-without-content-length", "/health", "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"ok\"}", false},
+		{"rejects-chunked", "/health", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{\"status\":\"ok\"}\r\n0\r\n\r\n", true},
+		{"rejects-negative-content-length", "/health", "HTTP/1.0 200 OK\r\nContent-Length: -1\r\n\r\n{\"status\":\"ok\"}", true},
+		{"rejects-conflicting-content-length", "/health", "HTTP/1.0 200 OK\r\nContent-Length: 15\r\nContent-Length: 16\r\n\r\n{\"status\":\"ok\"}", true},
+		{"rejects-malformed-status", "/health", "GARBAGE\r\n\r\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			address := startRawHTTPServer(t, func(conn net.Conn) {
+				defer conn.Close()
+				discardHTTPRequest(conn)
+				_, _ = io.WriteString(conn, tc.response)
+			})
+			i := &installer{}
+			err := i.requestReady(t.Context(), address, tc.path)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("case %s: err=%v wantError=%t", tc.name, err, tc.wantError)
+			}
+		})
+	}
+
+	t.Run("content-length-without-close", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		address := startRawHTTPServer(t, func(conn net.Conn) {
+			defer conn.Close()
+			discardHTTPRequest(conn)
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}")
+			<-release
+		})
+		i := &installer{}
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		if err := i.requestReady(ctx, address, "/health"); err != nil {
+			t.Fatalf("Expected success without server close: %v", err)
+		}
+	})
+
+	t.Run("context-canceled", func(t *testing.T) {
+		accepted := make(chan struct{}, 1)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		address := startRawHTTPServer(t, func(conn net.Conn) {
+			defer conn.Close()
+			discardHTTPRequest(conn)
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			<-release
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			<-accepted
+			cancel()
+		}()
+		i := &installer{}
+		err := i.requestReady(ctx, address, "/health")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("context-timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		address := startRawHTTPServer(t, func(conn net.Conn) {
+			defer conn.Close()
+			discardHTTPRequest(conn)
+			<-release
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		defer cancel()
+		i := &installer{}
+		err := i.requestReady(ctx, address, "/health")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Expected context.DeadlineExceeded, got %v", err)
+		}
+	})
+}
+
+func TestExtractPayload(t *testing.T) {
+	shared := bytes.Repeat([]byte("sub2api-zstd-payload-segment-0123456789"), 1024)
+	baseData := append(append([]byte("LINUX-BASE-"), shared...), []byte("-END-LINUX")...)
+	targetData := append(append([]byte("TARGET-BIN-"), shared...), []byte("-END-TARGET")...)
+	wrongBase := bytes.Repeat([]byte("WRONG-DICTIONARY-DATA-"), len(baseData)/len("WRONG-DICTIONARY-DATA-")+1)[:len(baseData)]
+
+	encode := func(t *testing.T, data, dict []byte) []byte {
+		t.Helper()
+		options := []zstd.EOption{zstd.WithEncoderCRC(true)}
+		if dict != nil {
+			options = append(options, zstd.WithEncoderDictRaw(0, dict))
+		}
+		encoder, err := zstd.NewWriter(nil, options...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer encoder.Close()
+		return encoder.EncodeAll(data, nil)
+	}
+
+	baseZst := encode(t, baseData, nil)
+	wrongBaseZst := encode(t, wrongBase, nil)
+	patchZst := encode(t, targetData, baseData)
+
+	withAssets := func(t *testing.T, mock fs.ReadFileFS) string {
+		t.Helper()
+		original := assets
+		assets = mock
+		t.Cleanup(func() { assets = original })
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		return tmpDir
+	}
+
+	assertCleanTemp := func(t *testing.T, tmpDir string) {
+		t.Helper()
+		leftovers, err := filepath.Glob(filepath.Join(tmpDir, "sub2api-plugins-payload-*"))
+		if err != nil || len(leftovers) != 0 {
+			t.Fatalf("Retained temporary payload directories: %v, err=%v", leftovers, err)
+		}
+	}
+
+	t.Run("linux-standalone", func(t *testing.T) {
+		tmpDir := withAssets(t, fstest.MapFS{
+			"payloads/linux-arm64.zst": {Data: baseZst},
+		})
+		path, cleanup, err := extractPayload("linux", "arm64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if filepath.Base(path) != "sub2api" {
+			t.Fatalf("Unexpected filename: %s", path)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0755 {
+			t.Fatalf("Unexpected permissions: %o", info.Mode().Perm())
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, baseData) {
+			t.Fatalf("Standalone payload mismatch: err=%v len=%d", err, len(got))
+		}
+		cleanup()
+		assertCleanTemp(t, tmpDir)
+	})
+
+	t.Run("darwin-patch", func(t *testing.T) {
+		tmpDir := withAssets(t, fstest.MapFS{
+			"payloads/linux-arm64.zst":        {Data: baseZst},
+			"payloads/darwin-arm64.patch.zst": {Data: patchZst},
+		})
+		path, cleanup, err := extractPayload("darwin", "arm64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if filepath.Base(path) != "sub2api" {
+			t.Fatalf("Unexpected filename: %s", path)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, targetData) {
+			t.Fatalf("Delta payload mismatch: err=%v len=%d", err, len(got))
+		}
+		cleanup()
+		assertCleanTemp(t, tmpDir)
+	})
+
+	t.Run("windows-patch-exe", func(t *testing.T) {
+		tmpDir := withAssets(t, fstest.MapFS{
+			"payloads/linux-amd64.zst":         {Data: baseZst},
+			"payloads/windows-amd64.patch.zst": {Data: patchZst},
+		})
+		path, cleanup, err := extractPayload("windows", "amd64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if filepath.Base(path) != "sub2api.exe" {
+			t.Fatalf("Expected .exe suffix, got %s", path)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, targetData) {
+			t.Fatalf("Windows delta payload mismatch: err=%v len=%d", err, len(got))
+		}
+		cleanup()
+		assertCleanTemp(t, tmpDir)
+	})
+
+	t.Run("wrong-dictionary", func(t *testing.T) {
+		tmpDir := withAssets(t, fstest.MapFS{
+			"payloads/linux-amd64.zst":         {Data: wrongBaseZst},
+			"payloads/windows-amd64.patch.zst": {Data: patchZst},
+		})
+		path, cleanup, err := extractPayload("windows", "amd64")
+		if err == nil || path != "" || cleanup != nil {
+			t.Fatalf("Expected failure for mismatched dictionary: path=%q cleanup=%v err=%v", path, cleanup != nil, err)
+		}
+		assertCleanTemp(t, tmpDir)
+	})
+
+	t.Run("corrupt-standalone", func(t *testing.T) {
+		corrupt := append([]byte(nil), baseZst...)
+		corrupt[len(corrupt)-1] ^= 0xff
+		tmpDir := withAssets(t, fstest.MapFS{
+			"payloads/linux-arm64.zst": {Data: corrupt},
+		})
+		path, cleanup, err := extractPayload("linux", "arm64")
+		if err == nil || path != "" || cleanup != nil {
+			t.Fatalf("Expected failure for corrupt standalone frame: path=%q cleanup=%v err=%v", path, cleanup != nil, err)
+		}
+		assertCleanTemp(t, tmpDir)
+	})
+
+	t.Run("corrupt-patch", func(t *testing.T) {
+		corrupt := append([]byte(nil), patchZst...)
+		corrupt[len(corrupt)-1] ^= 0xff
+		tmpDir := withAssets(t, fstest.MapFS{
+			"payloads/linux-arm64.zst":        {Data: baseZst},
+			"payloads/darwin-arm64.patch.zst": {Data: corrupt},
+		})
+		path, cleanup, err := extractPayload("darwin", "arm64")
+		if err == nil || path != "" || cleanup != nil {
+			t.Fatalf("Expected failure for corrupt patch frame: path=%q cleanup=%v err=%v", path, cleanup != nil, err)
+		}
+		assertCleanTemp(t, tmpDir)
+	})
+
+	t.Run("missing-payloads", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, system, arch string
+			files              fstest.MapFS
+		}{
+			{"missing-linux", "linux", "arm64", fstest.MapFS{}},
+			{"missing-base-for-patch", "darwin", "arm64", fstest.MapFS{"payloads/darwin-arm64.patch.zst": {Data: patchZst}}},
+			{"missing-patch", "darwin", "arm64", fstest.MapFS{"payloads/linux-arm64.zst": {Data: baseZst}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmpDir := withAssets(t, tc.files)
+				path, cleanup, err := extractPayload(tc.system, tc.arch)
+				if err == nil || path != "" || cleanup != nil {
+					t.Fatalf("Expected error for missing payload: path=%q cleanup=%v err=%v", path, cleanup != nil, err)
+				}
+				assertCleanTemp(t, tmpDir)
+			})
+		}
+	})
 }
 
 func TestInstallTransaction(t *testing.T) {

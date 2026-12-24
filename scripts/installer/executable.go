@@ -1,7 +1,6 @@
 package main
 
 import (
-	"compress/gzip"
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
@@ -10,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func checkExecutable(path, system, arch string) error {
@@ -74,21 +75,49 @@ func extractPayload(system, arch string) (string, func(), error) {
 	}
 	path := filepath.Join(directory, name)
 	err = func() error {
-		compressed, err := assets.Open("payloads/" + system + "-" + arch + ".gz")
-		if err != nil {
-			return err
+		basePath := "payloads/linux-" + arch + ".zst"
+		var decoder *zstd.Decoder
+		if system == "linux" {
+			compressed, err := assets.Open(basePath)
+			if err != nil {
+				return err
+			}
+			defer compressed.Close()
+			decoder, err = zstd.NewReader(compressed, zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return err
+			}
+		} else {
+			baseCompressed, err := assets.ReadFile(basePath)
+			if err != nil {
+				return err
+			}
+			baseDecoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return err
+			}
+			dict, err := baseDecoder.DecodeAll(baseCompressed, nil)
+			baseDecoder.Close()
+			baseCompressed = nil
+			if err != nil {
+				return err
+			}
+			compressed, err := assets.Open("payloads/" + system + "-" + arch + ".patch.zst")
+			if err != nil {
+				return err
+			}
+			defer compressed.Close()
+			decoder, err = zstd.NewReader(compressed, zstd.WithDecoderConcurrency(1), zstd.WithDecoderDictRaw(0, dict))
+			if err != nil {
+				return err
+			}
 		}
-		defer compressed.Close()
-		reader, err := gzip.NewReader(compressed)
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
+		defer decoder.Close()
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(f, reader)
+		_, copyErr := io.Copy(f, decoder)
 		return errors.Join(copyErr, f.Close())
 	}()
 	if err != nil {

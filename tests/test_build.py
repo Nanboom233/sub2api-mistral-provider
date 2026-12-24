@@ -114,7 +114,9 @@ class BuildTests(unittest.TestCase):
         (seed / "frontend").mkdir()
         (seed / "frontend/src").mkdir()
         (seed / "frontend/package.json").write_text('{"pnpm":{"overrides":{"fixture":"1.0.0"}}}\n')
-        (seed / "backend/go.mod").write_text("module fixture\n\ngo 1.27.0\n")
+        (seed / "backend/go.mod").write_text(
+            "module fixture\n\ngo 1.27.0\n\nrequire (\n\tgithub.com/klauspost/compress v1.20.2\n)\n"
+        )
         (seed / "backend/internal/eval").mkdir(parents=True)
         (seed / "backend/internal/eval/eval.go").write_text("package eval\nfunc value() int { return 21 }\n")
         (seed / "backend/internal/eval/unrelated_test.go").write_text(
@@ -164,10 +166,16 @@ class BuildTests(unittest.TestCase):
             elif args[:2] == ["go", "build"]:
                 if args[-1] == ".":
                     self.assertIn(f"-gcflags={build.INSTALLER_GCFLAGS}", args)
+                    system, arch = env["GOOS"], env["GOARCH"]
+                    expected_payloads = (
+                        [f"linux-{arch}.zst"]
+                        if system == "linux"
+                        else sorted([f"linux-{arch}.zst", f"{system}-{arch}.patch.zst"])
+                    )
                     selected = sorted(path.name for path in (Path(cwd) / "payloads").iterdir())
-                    self.assertEqual(selected, sorted({f'{env["GOOS"]}-{env["GOARCH"]}.gz', f'linux-{env["GOARCH"]}.gz'}))
+                    self.assertEqual(selected, expected_payloads)
                     for name in selected:
-                        self.assertEqual((Path(cwd) / "payloads" / name).read_bytes()[4:8], b"\x00\x00\x00\x00")
+                        self.assertEqual((Path(cwd) / "payloads" / name).read_bytes()[:4], b"\x28\xb5\x2f\xfd")
                 else:
                     self.assertNotIn(f"-gcflags={build.INSTALLER_GCFLAGS}", args)
                 if failure == "server" and args[-1] != "." or failure == "installer" and args[-1] == ".":
@@ -241,6 +249,8 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(list((workspace / "source/frontend/src").iterdir()), [])
             patches = [Path(call[-1]).name for call in calls if call[:2] == ["git", "apply"]]
             self.assertEqual(patches, ["a.patch", "z.patch", "change.patch"])
+            go_get, = [call for call in calls if call[:2] == ["go", "get"]]
+            self.assertEqual(go_get, ["go", "get", build.PTERM, f"{build.ZSTD_MODULE}@v1.20.2"])
             self.assertEqual(sum(call[:2] == ["go", "build"] and call[-1] == "." for call in calls), 1)
             self.assertEqual(sum(call[:2] == ["go", "build"] and call[-1] != "." for call in calls), 3)
             for namespace, owner in (("", "common"), ("alpha/", "alpha"), ("zeta/", "zeta")):
@@ -400,6 +410,145 @@ class BuildTests(unittest.TestCase):
             shutil.rmtree(root / "plugins/alpha/.git")
             with self.assertRaises(RuntimeError):
                 build.discover_plugins(root)
+
+    def test_require_zstd(self):
+        with patch.object(build.subprocess, "run", side_effect=FileNotFoundError("zstd")):
+            with self.assertRaises(RuntimeError):
+                build.require_zstd()
+
+        for case, completed in (
+            ("nonzero", subprocess.CompletedProcess(["zstd", "--version"], 1, "", "failed")),
+            ("unparseable", subprocess.CompletedProcess(["zstd", "--version"], 0, "zstd unknown\n", "")),
+            ("too-old", subprocess.CompletedProcess(["zstd", "--version"], 0, "*** Zstandard CLI (64-bit) v1.4.9 ***\n", "")),
+        ):
+            with self.subTest(case=case), patch.object(build.subprocess, "run", return_value=completed):
+                with self.assertRaises(RuntimeError):
+                    build.require_zstd()
+
+        for stdout, expected in (
+            ("*** Zstandard CLI (64-bit) v1.5.0 ***\n", (1, 5, 0)),
+            ("*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***\n", (1, 6, 0)),
+        ):
+            completed = subprocess.CompletedProcess(["zstd", "--version"], 0, stdout, "")
+            with self.subTest(expected=expected), patch.object(build.subprocess, "run", return_value=completed):
+                self.assertEqual(build.require_zstd(), expected)
+
+    def test_prepare_installer_pins_zstd_module(self):
+        valid_cases = (
+            (
+                "block-with-other-directives",
+                (
+                    "module fixture\n\ngo 1.27.0\n\n"
+                    "replace (\n\tgithub.com/klauspost/compress => ./local\n)\n"
+                    "exclude (\n\tgithub.com/klauspost/compress v1.0.0\n)\n"
+                    "// require github.com/klauspost/compress v1.1.0\n"
+                    "require (\n\tgithub.com/klauspost/compress v1.20.2 // indirect\n)\n"
+                ),
+            ),
+            (
+                "single-line",
+                "module fixture\n\ngo 1.27.0\n\nrequire github.com/klauspost/compress v1.20.2\n",
+            ),
+        )
+        for case, go_mod in valid_cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                root, seed = self.fixture(directory)
+                (seed / "backend/go.mod").write_text(go_mod)
+                workspace = directory / "workspace"
+                workspace.mkdir()
+                calls = []
+                empty_list = subprocess.CompletedProcess(["go", "list"], 0, "", "")
+                with (
+                    patch.object(build, "run", side_effect=lambda argv, cwd, env=None: calls.append(list(map(str, argv)))),
+                    patch.object(build.subprocess, "run", return_value=empty_list),
+                ):
+                    build.prepare_installer(workspace, seed, root, [], build.build_environment(TAG))
+                self.assertEqual(calls[0], ["go", "get", build.PTERM, f"{build.ZSTD_MODULE}@v1.20.2"])
+                self.assertEqual(calls[1], ["go", "mod", "tidy"])
+
+        missing_cases = (
+            ("absent", "module fixture\n\ngo 1.27.0\n"),
+            ("only-commented", "module fixture\n\ngo 1.27.0\n// require github.com/klauspost/compress v1.20.2\n"),
+            ("only-replace", "module fixture\n\ngo 1.27.0\nreplace (\n\tgithub.com/klauspost/compress => ./local\n)\n"),
+        )
+        for case, go_mod in missing_cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                root, seed = self.fixture(directory)
+                (seed / "backend/go.mod").write_text(go_mod)
+                workspace = directory / "workspace"
+                workspace.mkdir()
+                with self.assertRaises(RuntimeError):
+                    build.prepare_installer(workspace, seed, root, [], build.build_environment(TAG))
+
+    def test_embed_payloads_caching_determinism_and_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            workspace = directory / "workspace"
+            staging = workspace / "installer"
+            binaries = workspace / "binaries"
+            staging.mkdir(parents=True)
+            binaries.mkdir(parents=True)
+            shared = (b"sub2api-shared-segment-" * 2048)
+            linux_data = b"ELF-HDR" + shared + b"-linux-arm64"
+            darwin_data = b"MACHO-HDR" + shared + b"-darwin-arm64"
+            linux_bin = binaries / build.artifact_name("linux", "arm64", TAG)
+            darwin_bin = binaries / build.artifact_name("darwin", "arm64", TAG)
+            linux_bin.write_bytes(linux_data)
+            darwin_bin.write_bytes(darwin_data)
+
+            real_run = build.run
+            zstd_calls = []
+
+            def record_run(argv, cwd, env=None):
+                args = list(map(str, argv))
+                if args[0] == "zstd":
+                    zstd_calls.append(args)
+                real_run(argv, cwd, env)
+
+            with patch.object(build, "run", record_run):
+                build.embed_payloads(workspace, staging, TAG, ("darwin-arm64", "linux-arm64"))
+                self.assertEqual(
+                    sorted(path.name for path in (staging / "payloads").iterdir()),
+                    ["darwin-arm64.patch.zst", "linux-arm64.zst"],
+                )
+                first_linux = (staging / "payloads/linux-arm64.zst").read_bytes()
+                first_patch = (staging / "payloads/darwin-arm64.patch.zst").read_bytes()
+                self.assertEqual(first_linux[:4], b"\x28\xb5\x2f\xfd")
+                self.assertEqual(first_patch[:4], b"\x28\xb5\x2f\xfd")
+                self.assertEqual(len(zstd_calls), 2)
+
+                # Cache reuse: requesting linux-arm64 again does not re-run zstd and clears stale patch files.
+                build.embed_payloads(workspace, staging, TAG, ("linux-arm64",))
+                self.assertEqual(sorted(path.name for path in (staging / "payloads").iterdir()), ["linux-arm64.zst"])
+                self.assertEqual(len(zstd_calls), 2)
+
+                # Determinism and round-trip integrity after clearing cache.
+                shutil.rmtree(workspace / "payloads")
+                build.embed_payloads(workspace, staging, TAG, ("darwin-arm64", "linux-arm64"))
+                self.assertEqual(len(zstd_calls), 4)
+                self.assertEqual((staging / "payloads/linux-arm64.zst").read_bytes(), first_linux)
+                self.assertEqual((staging / "payloads/darwin-arm64.patch.zst").read_bytes(), first_patch)
+
+                decoded_linux = directory / "decoded-linux"
+                decoded_darwin = directory / "decoded-darwin"
+                subprocess.run(
+                    ["zstd", "-d", "-q", "-f", "-o", str(decoded_linux), str(staging / "payloads/linux-arm64.zst")],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "zstd", "-d", "-q", "-f", f"--patch-from={decoded_linux}",
+                        "-o", str(decoded_darwin), str(staging / "payloads/darwin-arm64.patch.zst"),
+                    ],
+                    check=True,
+                )
+                self.assertEqual(decoded_linux.read_bytes(), linux_data)
+                self.assertEqual(decoded_darwin.read_bytes(), darwin_data)
+
+                with self.assertRaises(RuntimeError):
+                    build.embed_payloads(workspace, staging, TAG, ("darwin-arm64",))
 
 
 if __name__ == "__main__":

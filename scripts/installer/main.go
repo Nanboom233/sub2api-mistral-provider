@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"embed"
@@ -8,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,7 +27,9 @@ const stagedPath = "/app/sub2api.plugins-new"
 const readinessTimeout = 120 * time.Second
 
 //go:embed payloads licenses
-var assets embed.FS
+var embeddedAssets embed.FS
+
+var assets fs.ReadFileFS = embeddedAssets
 
 var buildVersion string
 var versionRecord = regexp.MustCompile(`^Sub2API (\S+) \(commit: [^,\r\n]+, built: [^)\r\n]+\)$`)
@@ -238,22 +241,88 @@ func (i *installer) containerEndpoint(item container) (string, error) {
 func (i *installer) requestReady(ctx context.Context, address, path string) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+path, nil)
-	if err != nil {
-		return err
-	}
 	// Inspect supplies a direct container address. Do not send local checks through a host proxy.
-	client := &http.Client{
-		Transport:     &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	response, err := client.Do(req)
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", response.StatusCode)
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	mapIOErr := func(err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", path, address); err != nil {
+		return mapIOErr(err)
+	}
+	reader := bufio.NewReader(io.LimitReader(conn, 1<<20))
+	statusLine, err := reader.ReadString('\n')
+	if err != nil {
+		return mapIOErr(err)
+	}
+	statusLine = strings.TrimRight(statusLine, "\r\n")
+	fields := strings.SplitN(statusLine, " ", 3)
+	if len(fields) < 2 || !strings.HasPrefix(fields[0], "HTTP/") || len(fields[1]) != 3 {
+		return fmt.Errorf("invalid HTTP status line: %q", statusLine)
+	}
+	statusCode, err := strconv.Atoi(fields[1])
+	if err != nil || statusCode < 100 || statusCode > 999 {
+		return fmt.Errorf("invalid HTTP status code: %q", fields[1])
+	}
+	if statusCode != 200 {
+		return fmt.Errorf("HTTP %d", statusCode)
+	}
+	var contentLength int64
+	hasContentLength := false
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return mapIOErr(err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break
+		}
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			return fmt.Errorf("invalid HTTP header: %q", line)
+		}
+		name = strings.TrimSpace(name)
+		value = strings.TrimSpace(value)
+		if strings.EqualFold(name, "Transfer-Encoding") {
+			if strings.Contains(strings.ToLower(value), "chunked") {
+				return errors.New("unsupported chunked response")
+			}
+		} else if strings.EqualFold(name, "Content-Length") {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return fmt.Errorf("invalid Content-Length: %q", value)
+			}
+			if hasContentLength && parsed != contentLength {
+				return fmt.Errorf("conflicting Content-Length: %d and %d", contentLength, parsed)
+			}
+			contentLength = parsed
+			hasContentLength = true
+		}
+	}
+	var body io.Reader = reader
+	if hasContentLength {
+		body = io.LimitReader(reader, contentLength)
 	}
 	var data struct {
 		Status string
@@ -261,8 +330,8 @@ func (i *installer) requestReady(ctx context.Context, address, path string) erro
 			NeedsSetup *bool `json:"needs_setup"`
 		}
 	}
-	if err := json.NewDecoder(response.Body).Decode(&data); err != nil {
-		return err
+	if err := json.NewDecoder(body).Decode(&data); err != nil {
+		return mapIOErr(err)
 	}
 	if path == "/health" && data.Status != "ok" {
 		return fmt.Errorf(i.msg("Health status: %s"), data.Status)

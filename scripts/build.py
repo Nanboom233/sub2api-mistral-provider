@@ -2,7 +2,7 @@
 """Download Sub2API, apply all plugin patches, run tests, and build the installer."""
 
 import argparse
-import gzip
+from collections.abc import Iterable, Mapping
 import json
 import os
 import platform
@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 import urllib.request
 
 sys.dont_write_bytecode = True
@@ -22,6 +23,8 @@ UPSTREAM = "https://github.com/Wei-Shaw/sub2api.git"
 PNPM = "pnpm@12.16.1"
 TARGETS = (("linux", "amd64"), ("linux", "arm64"), ("darwin", "amd64"), ("darwin", "arm64"), ("windows", "amd64"))
 PTERM = "github.com/pterm/pterm@v0.12.84"
+ZSTD_MODULE = "github.com/klauspost/compress"
+MIN_ZSTD_VERSION = (1, 5, 0)
 GO_BUILD_FLAGS = "-trimpath -gcflags=all=-dwarf=false"
 # Go 1.27.4/1.27.5 (cmd/go/internal/work/buildid.go:696-714) skips the GOCACHE
 # archive write for the command-line package with -buildid=.
@@ -105,14 +108,67 @@ def collect_licenses(staging, root, plugins):
             shutil.copytree(owner / "licenses", target, dirs_exist_ok=True)
 
 
-def prepare_installer(workspace, tree, root, plugins, env):
+def require_zstd() -> tuple[int, int, int]:
+    """Verify that the zstd CLI is installed and supports --patch-from.
+
+    Returns:
+        The parsed (major, minor, patch) version tuple.
+    """
+    minimum = ".".join(map(str, MIN_ZSTD_VERSION))
+    try:
+        result = subprocess.run(["zstd", "--version"], text=True, capture_output=True, check=False)
+    except OSError as error:
+        raise RuntimeError(f"zstd >= {minimum} is required: {error}") from error
+    output = (result.stdout + "\n" + result.stderr).strip()
+    if result.returncode != 0:
+        raise RuntimeError(f"zstd >= {minimum} is required: zstd --version failed: {output}")
+    match = re.search(r"\bv(\d+)\.(\d+)\.(\d+)\b", output)
+    if match is None:
+        raise RuntimeError(f"Cannot parse zstd version from: {output!r}")
+    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if version < MIN_ZSTD_VERSION:
+        found = ".".join(map(str, version))
+        raise RuntimeError(f"zstd >= {minimum} is required, found {found}: {output}")
+    return version
+
+
+def prepare_installer(workspace: Path, tree: Path, root: Path, plugins: list[Path], env: Mapping[str, str]) -> Path:
+    """Stage the installer module, pin dependencies, and collect license texts.
+
+    Returns:
+        Path to the staged installer Go module directory.
+    """
     staging = workspace / "installer"
     shutil.copytree(root / "scripts/installer", staging)
     lines = (tree / "backend/go.mod").read_text().splitlines()
     directives = [line for line in lines if line.startswith(("go ", "toolchain "))]
+    compress_version: Optional[str] = None
+    in_require = False
+    for raw_line in lines:
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_require:
+            if line == ")":
+                in_require = False
+                continue
+            parts = line.split()
+        elif re.match(r"^require(?:\s|\()", line):
+            rest = line[len("require"):].strip()
+            if rest == "(":
+                in_require = True
+                continue
+            parts = rest.split()
+        else:
+            continue
+        if len(parts) >= 2 and parts[0].strip('"') == ZSTD_MODULE:
+            compress_version = parts[1]
+            break
+    if not compress_version:
+        raise RuntimeError(f"Missing {ZSTD_MODULE} version in upstream backend/go.mod")
     (staging / "go.mod").write_text("module sub2api-plugins-installer\n\n" + "\n".join(directives) + "\n")
     dependency_env = dict(env, GOFLAGS=f"-mod=mod {GO_BUILD_FLAGS}")
-    run(["go", "get", PTERM], staging, dependency_env)
+    run(["go", "get", PTERM, f"{ZSTD_MODULE}@{compress_version}"], staging, dependency_env)
     run(["go", "mod", "tidy"], staging, dependency_env)
     collect_licenses(staging, root, plugins)
     modules = subprocess.run(["go", "list", "-m", "-json", "all"], cwd=staging, env=env, text=True, capture_output=True, check=True)
@@ -205,23 +261,44 @@ def server(workspace, tag, target):
     return binary
 
 
-def embed_payloads(workspace, staging, tag, targets):
+def embed_payloads(workspace: Path, staging: Path, tag: str, targets: Iterable[str]) -> None:
+    """Compress required server binaries into staging/payloads using zstd."""
     payloads = staging / "payloads"
     if payloads.exists():
         shutil.rmtree(payloads)
     payloads.mkdir()
-    for target in sorted(set(targets)):
+    unique_targets = sorted(set(targets))
+    cache = workspace / "payloads"
+    cache.mkdir(exist_ok=True)
+    for target in unique_targets:
         system, arch = target.split("-")
         binary = workspace / "binaries" / artifact_name(system, arch, tag)
-        with (
-            binary.open("rb") as original,
-            (payloads / (target + ".gz")).open("wb") as raw,
-            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed,
-        ):
-            shutil.copyfileobj(original, compressed)
+        if system == "linux":
+            payload_name = f"linux-{arch}.zst"
+            command = ["zstd", "-19", "-T0", "-q", "-f"]
+        else:
+            base_target = f"linux-{arch}"
+            if base_target not in unique_targets:
+                raise RuntimeError(f"Missing base Linux target {base_target} for {target}")
+            base_binary = workspace / "binaries" / artifact_name("linux", arch, tag)
+            payload_name = f"{system}-{arch}.patch.zst"
+            command = ["zstd", "-19", "-T0", f"--patch-from={base_binary}", "-q", "-f"]
+        cached = cache / payload_name
+        if not cached.is_file():
+            temporary = cache / f"{payload_name}.tmp"
+            try:
+                run([*command, "-o", str(temporary), str(binary)], workspace)
+                temporary.replace(cached)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        shutil.copyfile(cached, payloads / payload_name)
 
 
-def prepare(root, workspace, tag):
+def prepare(root: Path, workspace: Path, tag: str) -> None:
+    """Verify tooling, build frontend, run tests, and prepare installer staging."""
+    require_zstd()
+    shutil.rmtree(workspace / "payloads", ignore_errors=True)
     tree = workspace / "source"
     plugins = discover_plugins(root)
     env = build_environment(tag)
