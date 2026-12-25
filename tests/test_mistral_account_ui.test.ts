@@ -24,18 +24,19 @@ import { useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
 import { getModelsByPlatform, getPresetMappingsByPlatform } from '@/composables/useModelWhitelist'
 import { PROVIDER_MISTRAL, PROVIDERS, QUOTA_ONLY_PROVIDERS } from '@/constants/channelMonitor'
 import type { CNProviderQuotaProbeResult } from '@/api/admin/cnProviders'
-import type { Account } from '@/types'
+import type { Account, WindowStats } from '@/types'
 
 vi.mock('@/utils/featureFlags', async importOriginal => ({
   ...await importOriginal<typeof import('@/utils/featureFlags')>(),
   isChannelMonitorV1Mode: () => true
 }))
 
-const { queryQuota, createAccount, updateAccount, getACPStatus, installACP, createMonitor, updateMonitor, listMonitors } = vi.hoisted(() => ({
+const { queryQuota, createAccount, updateAccount, getAccountUsage, getACPStatus, installACP, createMonitor, updateMonitor, listMonitors } = vi.hoisted(() => ({
   listMonitors: vi.fn(),
   queryQuota: vi.fn(),
   createAccount: vi.fn(),
   updateAccount: vi.fn(),
+  getAccountUsage: vi.fn(),
   getACPStatus: vi.fn(),
   installACP: vi.fn(),
   createMonitor: vi.fn(),
@@ -45,6 +46,7 @@ vi.mock('@/api/admin', () => ({ adminAPI: {
   accounts: {
     create: createAccount,
     update: updateAccount,
+    getUsage: getAccountUsage,
     list: vi.fn().mockResolvedValue({ items: [] }),
     getById: vi.fn().mockRejectedValue(new Error('missing')),
     getAvailableModels: vi.fn().mockResolvedValue([]),
@@ -158,6 +160,7 @@ beforeEach(() => {
   installACP.mockReset().mockResolvedValue(acpStatus('downloading', 5))
   createAccount.mockReset().mockResolvedValue({ id: 77, platform: 'mistral', type: 'apikey' })
   updateAccount.mockReset().mockResolvedValue({ id: 77, platform: 'mistral', type: 'apikey' })
+  getAccountUsage.mockReset().mockResolvedValue({ updated_at: null, five_hour: null, seven_day: null, seven_day_sonnet: null, balance: 12 })
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -672,6 +675,140 @@ describe('Mistral quota cell', () => {
       expect(wrapper.findComponent(MistralQuotaCell).exists()).toBe(false)
       expect(wrapper.findComponent(CNProviderQuotaCell).exists()).toBe(true)
     })
+  })
+
+  it('renders native todayStats pills and localized billing tooltips above MistralQuotaCell without fetching /usage', async () => {
+    const pillRowTexts = (wrapper: VueWrapper) => {
+      const accountPill = wrapper.get('span[title="usage.accountBilled"]').element
+      return Array.from(accountPill.parentElement?.querySelectorAll('span') ?? []).map(el => el.textContent?.trim())
+    }
+    const dashPlaceholders = (wrapper: VueWrapper) =>
+      Array.from(wrapper.element.querySelectorAll('div')).filter(el => el.children.length === 0 && el.textContent?.trim() === '-')
+
+    const screenshotStats: WindowStats = {
+      requests: 949,
+      tokens: 122_200_000,
+      cost: 45.07,
+      standard_cost: 45.07,
+      user_cost: 45.07
+    }
+    await withWrapper(
+      mount(AccountUsageCell, { props: { account: makeAccount(), todayStats: screenshotStats } }),
+      async wrapper => {
+        await flushPromises()
+        expect(pillRowTexts(wrapper)).toEqual(['949 req', '122.2M', 'A $45.07', 'U $45.07'])
+        const accountBilled = wrapper.findAll('span[title="usage.accountBilled"]')
+        const userBilled = wrapper.findAll('span[title="usage.userBilled"]')
+        expect(accountBilled.map(node => node.text())).toEqual(['A $45.07'])
+        expect(userBilled.map(node => node.text())).toEqual(['U $45.07'])
+        const quotaRoot = wrapper.get('[data-test="mistral-quota"]').element
+        expect(accountBilled[0].element.compareDocumentPosition(quotaRoot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(bars(wrapper)).toEqual([10, 25])
+        expect(wrapper.findComponent(CNProviderQuotaCell).exists()).toBe(false)
+        expect(dashPlaceholders(wrapper)).toHaveLength(0)
+        expect(getAccountUsage).not.toHaveBeenCalled()
+      }
+    )
+
+    const zeroStats: WindowStats = { requests: 0, tokens: 0, cost: 0, standard_cost: 0, user_cost: 0 }
+    await withWrapper(
+      mount(AccountUsageCell, { props: { account: makeAccount(), todayStats: zeroStats } }),
+      async wrapper => {
+        await flushPromises()
+        expect(pillRowTexts(wrapper)).toEqual(['0 req', '0', 'A $0.00', 'U $0.00'])
+        expect(bars(wrapper)).toEqual([10, 25])
+        expect(dashPlaceholders(wrapper)).toHaveLength(0)
+        expect(getAccountUsage).not.toHaveBeenCalled()
+      }
+    )
+  })
+
+  it('renders todayStats pills for 0-tier PayG accounts, loading skeletons while fetching, and relay pills without MistralQuotaCell', async () => {
+    const dashPlaceholders = (wrapper: VueWrapper) =>
+      Array.from(wrapper.element.querySelectorAll('div')).filter(el => el.children.length === 0 && el.textContent?.trim() === '-')
+
+    const payg = makeAccount({
+      credentials: { account_mode: 'payg', base_url: 'https://api.mistral.ai/v1' },
+      extra: {
+        mistral_usage_snapshot: {
+          vibe: { used_percent: 0, initial_budget: 0 },
+          api: { used_percent: 0, initial_budget: 0 },
+          updated_at: new Date().toISOString()
+        }
+      }
+    })
+    const paygStats: WindowStats = { requests: 18, tokens: 340_000, cost: 1.24, standard_cost: 1.24, user_cost: 1.49 }
+    await withWrapper(
+      mount(AccountUsageCell, { props: { account: payg, todayStats: paygStats } }),
+      async wrapper => {
+        await flushPromises()
+        const accountPill = wrapper.get('span[title="usage.accountBilled"]')
+        const rowSpans = Array.from(accountPill.element.parentElement?.querySelectorAll('span') ?? []).map(el => el.textContent?.trim())
+        expect(rowSpans).toEqual(['18 req', '340.0K', 'A $1.24', 'U $1.49'])
+        expect(accountPill.element.compareDocumentPosition(wrapper.get('[data-test="mistral-quota"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(bars(wrapper)).toEqual([])
+        expect(wrapper.find(probeButton).exists()).toBe(true)
+        expect(dashPlaceholders(wrapper)).toHaveLength(0)
+        expect(getAccountUsage).not.toHaveBeenCalled()
+      }
+    )
+
+    await withWrapper(
+      mount(AccountUsageCell, { props: { account: makeAccount(), todayStats: null, todayStatsLoading: true } }),
+      async wrapper => {
+        await flushPromises()
+        const pulses = wrapper.findAll('.animate-pulse')
+        expect(pulses).toHaveLength(3)
+        expect(pulses[0].element.compareDocumentPosition(wrapper.get('[data-test="mistral-quota"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(wrapper.find('span[title="usage.accountBilled"]').exists()).toBe(false)
+        expect(wrapper.find('span[title="usage.userBilled"]').exists()).toBe(false)
+        expect(bars(wrapper)).toEqual([10, 25])
+        expect(dashPlaceholders(wrapper)).toHaveLength(0)
+        expect(getAccountUsage).not.toHaveBeenCalled()
+      }
+    )
+
+    const relay = makeAccount({ credentials: { account_mode: 'vibe_http', base_url: 'https://relay.example.com/v1' } })
+    const relayStats: WindowStats = { requests: 7, tokens: 88_000, cost: 0.61, standard_cost: 0.61, user_cost: 0.61 }
+    await withWrapper(
+      mount(AccountUsageCell, { props: { account: relay, todayStats: relayStats } }),
+      async wrapper => {
+        await flushPromises()
+        const accountPill = wrapper.get('span[title="usage.accountBilled"]')
+        const rowSpans = Array.from(accountPill.element.parentElement?.querySelectorAll('span') ?? []).map(el => el.textContent?.trim())
+        expect(rowSpans).toEqual(['7 req', '88.0K', 'A $0.61', 'U $0.61'])
+        expect(wrapper.findComponent(MistralQuotaCell).exists()).toBe(false)
+        expect(dashPlaceholders(wrapper)).toHaveLength(0)
+        expect(getAccountUsage).not.toHaveBeenCalled()
+      }
+    )
+  })
+
+  it('renders todayStats pills only once when extra.quota_script is configured', async () => {
+    const base = makeAccount()
+    const scripted = makeAccount({
+      extra: {
+        ...base.extra,
+        quota_script: 'return { balance: 12 }'
+      }
+    })
+    const stats: WindowStats = { requests: 42, tokens: 1_500_000, cost: 3.2, standard_cost: 3.2, user_cost: 3.2 }
+    await withWrapper(
+      mount(AccountUsageCell, { props: { account: scripted, todayStats: stats } }),
+      async wrapper => {
+        await flushPromises()
+        const accountPills = wrapper.findAll('span[title="usage.accountBilled"]')
+        const userPills = wrapper.findAll('span[title="usage.userBilled"]')
+        expect(accountPills.map(node => node.text())).toEqual(['A $3.20'])
+        expect(userPills.map(node => node.text())).toEqual(['U $3.20'])
+        expect(wrapper.findAll('span').filter(node => node.text().trim().startsWith('A $'))).toHaveLength(1)
+        expect(wrapper.findAll('span').filter(node => node.text().trim().startsWith('U $'))).toHaveLength(1)
+        const rowSpans = Array.from(accountPills[0].element.parentElement?.querySelectorAll('span') ?? []).map(el => el.textContent?.trim())
+        expect(rowSpans).toEqual(['42 req', '1.5M', 'A $3.20', 'U $3.20'])
+        expect(accountPills[0].element.compareDocumentPosition(wrapper.get('[data-test="mistral-quota"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(bars(wrapper)).toEqual([10, 25])
+      }
+    )
   })
 })
 
