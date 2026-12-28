@@ -94,6 +94,26 @@ func TestMistralGatewayModelsAndRetrieve(t *testing.T) {
 		require.Equal(t, allowed, listIDs(callModels(service.PlatformMistral, "", nil)))
 		require.Equal(t, http.StatusNotFound, callModels(service.PlatformMistral, "mistral-large-latest", nil).Code)
 	})
+
+	t.Run("Composite applies both group and channel filters to Mistral defaults", func(t *testing.T) {
+		channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
+			channels: []service.Channel{{
+				ID: 2, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
+				ModelPricing: []service.ChannelModelPricing{{
+					Platform: service.PlatformMistral, Models: []string{"mistral-small-latest", "mistral-large-latest"},
+				}},
+			}},
+			platforms: map[int64]string{groupID: service.PlatformComposite},
+		}, nil, nil, nil, nil)
+		// Keep the catalog nonempty so aggregate fallback cannot hide a missing Mistral entry.
+		routes := &gatewayModelsRouteRepoStub{routes: []service.CompositeModelRoute{{
+			ID: 1, GroupID: groupID, Enabled: true, PublicModel: "other-route",
+			MatchType: service.CompositeRouteMatchExact, Endpoint: service.CompositeRouteEndpointAny,
+			TargetPlatform: service.PlatformOpenAI, UpstreamModel: "gpt-5.4",
+		}}}
+		h = newGatewayModelsHandlerWithChannel(repo, channels, routes)
+		require.Equal(t, []string{"mistral-small-latest"}, listIDs(callModels(service.PlatformComposite, "", allow)))
+	})
 }
 
 // TestMistralACPAdminEndpoints invokes the AccountHandler ACP methods directly

@@ -1,8 +1,8 @@
 diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
-index 5a9bcbc..2c1b13d 100644
+index 488560e..35ac486 100644
 --- a/backend/internal/handler/openai_gateway_handler.go
 +++ b/backend/internal/handler/openai_gateway_handler.go
-@@ -3335,7 +3335,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3453,7 +3453,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  	subscription, _ := middleware2.GetSubscriptionFromContext(c)
  	requestPlatform := openAICompatibleRequestPlatform(ctx, apiKey)
  	requiredTransport := service.OpenAIUpstreamTransportResponsesWebsocketV2Ingress
@@ -2665,10 +2665,10 @@ index 4e5eb63..e59875f 100644
  	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
  	releaseUpstreamCtx()
 diff --git a/backend/internal/service/openai_gateway_chat_completions.go b/backend/internal/service/openai_gateway_chat_completions.go
-index e442183..cd9f8aa 100644
+index aa7c812..83b177e 100644
 --- a/backend/internal/service/openai_gateway_chat_completions.go
 +++ b/backend/internal/service/openai_gateway_chat_completions.go
-@@ -95,7 +95,12 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
+@@ -97,7 +97,12 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
  	body []byte,
  	promptCacheKey string,
  	defaultMappedModel string,
@@ -2683,7 +2683,7 @@ index e442183..cd9f8aa 100644
  }
  
 diff --git a/backend/internal/service/openai_gateway_forward.go b/backend/internal/service/openai_gateway_forward.go
-index 65450a4..b4948c6 100644
+index ab4a495..844bc6a 100644
 --- a/backend/internal/service/openai_gateway_forward.go
 +++ b/backend/internal/service/openai_gateway_forward.go
 @@ -20,10 +20,19 @@ import (
@@ -2708,7 +2708,7 @@ index 65450a4..b4948c6 100644
  	ClearActualOpenAIUpstreamEndpoint(c)
  	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 diff --git a/backend/internal/service/openai_gateway_messages.go b/backend/internal/service/openai_gateway_messages.go
-index 2a3906d..20d86b9 100644
+index 117fcfc..ce47ae2 100644
 --- a/backend/internal/service/openai_gateway_messages.go
 +++ b/backend/internal/service/openai_gateway_messages.go
 @@ -32,7 +32,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
@@ -2722,14 +2722,14 @@ index 2a3906d..20d86b9 100644
 +		ctx, finishMistral = s.beginMistralForward(ctx, c, account, time.Now(), gjson.GetBytes(body, "model").String(), &forwardResult, &forwardErr)
 +		defer finishMistral()
 +	}
- 	// 工具 Schema 清洗必须先于所有分流：下游每条路径（原生 Anthropic 直通、
- 	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
- 	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
+ 	if diagnosticRequestedReasoningEffortFromContext(ctx) == nil {
+ 		ctx = WithRawRequestedReasoningEffort(ctx, body)
+ 	}
 diff --git a/backend/internal/service/openai_gateway_service.go b/backend/internal/service/openai_gateway_service.go
-index 5e90b31..6cc94d3 100644
+index 62a42ed..ed11d81 100644
 --- a/backend/internal/service/openai_gateway_service.go
 +++ b/backend/internal/service/openai_gateway_service.go
-@@ -465,6 +465,7 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
+@@ -469,6 +469,7 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
  
  // OpenAIGatewayService handles OpenAI API gateway operations
  type OpenAIGatewayService struct {
@@ -2737,7 +2737,7 @@ index 5e90b31..6cc94d3 100644
  	accountRepo           AccountRepository
  	usageLogRepo          UsageLogRepository
  	usageBillingRepo      UsageBillingRepository
-@@ -755,6 +756,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
+@@ -759,6 +760,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
  		return
  	}
  	s.openaiCompatSessionResponses.Close()
@@ -2773,7 +2773,7 @@ index 19f2bc0..12327b9 100644
  	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
  }
 diff --git a/backend/internal/service/openai_ws_forwarder_ingress.go b/backend/internal/service/openai_ws_forwarder_ingress.go
-index cd1e8cb..7273d72 100644
+index 5064071..c8dae95 100644
 --- a/backend/internal/service/openai_ws_forwarder_ingress.go
 +++ b/backend/internal/service/openai_ws_forwarder_ingress.go
 @@ -116,7 +116,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
@@ -2786,7 +2786,7 @@ index cd1e8cb..7273d72 100644
  	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
  	ingressMode := OpenAIWSIngressModeCtxPool
 diff --git a/backend/internal/service/openai_ws_http_bridge.go b/backend/internal/service/openai_ws_http_bridge.go
-index 5d082a0..8499809 100644
+index dd830bc..7379a7c 100644
 --- a/backend/internal/service/openai_ws_http_bridge.go
 +++ b/backend/internal/service/openai_ws_http_bridge.go
 @@ -465,7 +465,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
@@ -2828,7 +2828,7 @@ index 5d082a0..8499809 100644
  		if err != nil {
  			if turn == 1 {
  				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
-@@ -649,7 +661,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
+@@ -653,7 +665,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
  		if retryErr != nil {
  			return nil, fmt.Errorf("normalize websocket http bridge rejected field retry: %w", retryErr)
  		}

@@ -9,7 +9,7 @@ index 48b3fa4..3491c28 100644
 -  "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud",
 +  "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud", "mistral",
  ];
-
+ 
  /** 全部平台全 null 的 map，用于断言归一化默认值 */
 diff --git a/frontend/src/api/admin/channelMonitor.ts b/frontend/src/api/admin/channelMonitor.ts
 index 6ac25d1..e0f7b3c 100644
@@ -24,7 +24,7 @@ index 6ac25d1..e0f7b3c 100644
  export type BodyOverrideMode = 'off' | 'merge' | 'replace'
  export type APIMode = 'chat_completions' | 'responses'
 @@ -28,7 +29,7 @@ export type CheckMode = 'probe' | 'quota' | 'quota_probe'
-
+ 
  /** 配额快照中的单个用量窗口（与后端 domain.MonitorQuotaTier 一致）。 */
  export interface MonitorQuotaTier {
 -  /** 5h | 7d | 7d-sonnet | 7d-fable | 30d | daily | weekly | total */
@@ -39,10 +39,10 @@ index 6ac25d1..e0f7b3c 100644
 +  no_budget?: boolean
 +  payg_enabled?: boolean
  }
-
+ 
  export interface MonitorBalance {
 @@ -46,7 +49,7 @@ export interface MonitorBalance {
-
+ 
  /** 归一化配额快照（与后端 domain.MonitorQuotaSnapshot 一致）。 */
  export interface MonitorQuotaSnapshot {
 -  /** usage | cn_quota | cn_balance */
@@ -113,7 +113,7 @@ index 0000000..acc76af
 +
 +export default { getACPStatus, installACP }
 diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
-index f4f74b6..a005d96 100644
+index 2de2b73..0b0efbf 100644
 --- a/frontend/src/components/account/AccountUsageCell.vue
 +++ b/frontend/src/components/account/AccountUsageCell.vue
 @@ -753,6 +753,8 @@
@@ -144,13 +144,13 @@ index f4f74b6..a005d96 100644
    // 由 CNProviderQuotaCell / CNProviderBalanceCell 自行探测与展示。
    if (isMultiProtocolApiKeyPlatform(props.account.platform)) {
 diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
-index 32043b2..06b95e3 100644
+index 6378a12..6e0cf19 100644
 --- a/frontend/src/components/account/CreateAccountModal.vue
 +++ b/frontend/src/components/account/CreateAccountModal.vue
 @@ -745,6 +745,11 @@
          </div>
        </div>
-
+ 
 +      <MistralACPRuntimeField
 +        v-if="show && mistralApiKeyMode === 'vibe_acp'"
 +        @update:block-reason="mistralACPBlockReason = $event"
@@ -162,7 +162,7 @@ index 32043b2..06b95e3 100644
 @@ -3374,6 +3379,11 @@
          </div>
        </div>
-
+ 
 +      <MistralAccountFields
 +        v-if="mistralApiKeyMode && mistralApiKeyMode !== 'payg'"
 +        v-model="mistralAllowApiFallback"
@@ -171,7 +171,7 @@ index 32043b2..06b95e3 100644
        <div>
          <div class="mb-1 flex items-center gap-2">
            <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
-@@ -4066,41 +4076,43 @@
+@@ -4098,41 +4108,43 @@
          <button @click="handleClose" type="button" class="btn btn-secondary">
            {{ t('common.cancel') }}
          </button>
@@ -249,7 +249,7 @@ index 32043b2..06b95e3 100644
        </div>
        <div v-else class="flex justify-between gap-3">
          <button type="button" class="btn btn-secondary" @click="goBackToBasicInfo">
-@@ -4432,6 +4444,9 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
+@@ -4464,6 +4476,9 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
  import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
  import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
  import Toggle from '@/components/common/Toggle.vue'
@@ -259,7 +259,7 @@ index 32043b2..06b95e3 100644
  import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
  import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
  import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
-@@ -4532,7 +4547,9 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
+@@ -4572,7 +4587,9 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
  const baseUrlHint = computed(() => {
    if (form.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
    if (form.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
@@ -269,9 +269,9 @@ index 32043b2..06b95e3 100644
 +  }
    return t('admin.accounts.baseUrlHint')
  })
-
-@@ -4565,6 +4582,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
-
+ 
+@@ -4605,6 +4622,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
+ 
  const apiKeyValuePlaceholder = computed(() => {
    switch (form.platform) {
 +    case 'mistral':
@@ -279,7 +279,7 @@ index 32043b2..06b95e3 100644
      case 'openai':
        return 'sk-proj-...'
      case 'gemini':
-@@ -4683,6 +4702,7 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
+@@ -4723,6 +4742,7 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
  // ── 国产供应商（Kimi / Zhipu / DeepSeek）账号类型、API 协议与端点 ──
  // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 openCodeAccountMode。
  const accountMode = ref<string>('payg')
@@ -287,20 +287,20 @@ index 32043b2..06b95e3 100644
  const openCodeAccountMode = ref<OpenCodeAccountMode>('zen')
  // Ollama Cloud 双额度模式：legacy（5h/7d 滚动窗口）/ credits（月度美元信用池）。
  const ollamaAccountMode = ref<OllamaCloudAccountMode>('ollama_legacy')
-@@ -5396,6 +5416,12 @@ const form = reactive({
-   group_ids: [] as number[],
-   expires_at: null as number | null
- })
+@@ -5448,6 +5468,12 @@ const resolvedConcurrency = computed(() => resolvePositiveIntInput(form.concurre
+ const resolvedLoadFactor = computed(() => resolveOptionalPositiveIntInput(form.load_factor))
+ const resolvedPriority = computed(() => resolvePositiveIntInput(form.priority, 1))
+ const resolvedRateMultiplier = computed(() => resolveNonNegativeNumberInput(form.rate_multiplier, 1))
 +const mistralApiKeyMode = computed(() =>
 +  form.platform === 'mistral' && accountCategory.value === 'apikey'
 +    ? resolveProviderAccountMode('mistral', accountMode.value)
 +    : null
 +)
 +const mistralACPBlockReason = ref('')
-
+ 
  // Helper to check if current type needs OAuth flow
  const isOAuthFlow = computed(() => {
-@@ -5594,6 +5620,9 @@ watch(
+@@ -5646,6 +5672,9 @@ watch(
        anthropicAPIKeyAuthScheme.value = 'x_api_key'
        webSearchEmulationMode.value = 'default'
      }
@@ -310,7 +310,7 @@ index 32043b2..06b95e3 100644
      // 请求头覆写为平台相关配置（常用头集合不同），切换平台时清空，
      // 避免上一平台的配置行被提交到新平台账号
      headerOverrideEnabled.value = false
-@@ -6016,6 +6045,7 @@ const resetForm = () => {
+@@ -6070,6 +6099,7 @@ const resetForm = () => {
    upstreamGroupSyncEnabled.value = false
    createSchedulingThresholdOverrideEnabled.value = false
    createSchedulingThresholdOverrideValue.value = 100
@@ -318,9 +318,9 @@ index 32043b2..06b95e3 100644
    editQuotaLimit.value = null
    editQuotaDailyLimit.value = null
    editQuotaWeeklyLimit.value = null
-@@ -6351,6 +6381,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
+@@ -6415,6 +6445,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
  }
-
+ 
  const handleSubmit = async () => {
 +  // The Mistral ACP runtime must be ready before a Vibe ACP account is sent.
 +  if (mistralACPBlockReason.value) {
@@ -329,9 +329,9 @@ index 32043b2..06b95e3 100644
    // For OAuth-based type, handle OAuth flow (goes to step 2)
    if (isOAuthFlow.value) {
      if (!isGrokSSOInputMethod.value && !form.name.trim()) {
-@@ -6645,7 +6679,17 @@ const handleSubmit = async () => {
+@@ -6709,7 +6743,17 @@ const handleSubmit = async () => {
    }
-
+ 
    form.credentials = credentials
 -  const extra = buildAnthropicExtra(buildOpenAIExtra())
 +  const baseExtra = buildAnthropicExtra(buildOpenAIExtra())
@@ -345,11 +345,11 @@ index 32043b2..06b95e3 100644
 +    }
 +    extra = Object.keys(next).length ? next : undefined
 +  }
-
+ 
    await doCreateAccount({
      ...form,
 diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
-index 387cc4e..bde01e3 100644
+index 8ef3208..be503b2 100644
 --- a/frontend/src/components/account/EditAccountModal.vue
 +++ b/frontend/src/components/account/EditAccountModal.vue
 @@ -57,7 +57,9 @@
@@ -385,10 +385,10 @@ index 387cc4e..bde01e3 100644
              "
            />
            <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
-@@ -1954,6 +1962,11 @@
+@@ -1921,6 +1929,11 @@
          <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
        </div>
-
+ 
 +      <MistralAccountFields
 +        v-if="mistralApiKeyMode && mistralApiKeyMode !== 'payg'"
 +        v-model="mistralAllowApiFallback"
@@ -397,7 +397,7 @@ index 387cc4e..bde01e3 100644
        <UpstreamRequestIdHeaderField
          v-model="upstreamRequestIdHeader"
          :platform="account.platform"
-@@ -3530,35 +3543,37 @@
+@@ -3561,35 +3574,37 @@
          <button @click="handleClose" type="button" class="btn btn-secondary">
            {{ t('common.cancel') }}
          </button>
@@ -463,7 +463,7 @@ index 387cc4e..bde01e3 100644
        </div>
      </template>
    </BaseDialog>
-@@ -3620,6 +3635,9 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
+@@ -3659,6 +3674,9 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
  import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
  import GroupSelector from '@/components/common/GroupSelector.vue'
  import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
@@ -473,7 +473,7 @@ index 387cc4e..bde01e3 100644
  import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
  import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
  import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
-@@ -3832,7 +3850,9 @@ const baseUrlHint = computed(() => {
+@@ -3871,7 +3889,9 @@ const baseUrlHint = computed(() => {
    if (!props.account) return t('admin.accounts.baseUrlHint')
    if (props.account.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
    if (props.account.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
@@ -483,8 +483,8 @@ index 387cc4e..bde01e3 100644
 +  }
    return t('admin.accounts.baseUrlHint')
  })
-
-@@ -3896,6 +3916,13 @@ const editApiProtocol = ref<CnApiProtocol>('adaptive')
+ 
+@@ -3935,6 +3955,13 @@ const editApiProtocol = ref<CnApiProtocol>('adaptive')
  const editOpenCodeGoProtocolRules = ref<OpenCodeGoProtocolRule[]>(cloneOpenCodeGoProtocolRules())
  // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 editOpenCodeAccountMode。
  const editAccountMode = ref<string>('payg')
@@ -498,7 +498,7 @@ index 387cc4e..bde01e3 100644
  const editOpenCodeAccountMode = ref<OpenCodeAccountMode>('go')
  // 国产厂商的接入模式只有 payg / coding。
  const cnPresetMode = computed<CnAccountMode>(() => (editAccountMode.value === 'coding' ? 'coding' : 'payg'))
-@@ -4912,6 +4939,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+@@ -4971,6 +4998,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
    mixedChannelWarningRawMessage.value = ''
    mixedChannelWarningAction.value = null
    form.name = newAccount.name
@@ -506,7 +506,7 @@ index 387cc4e..bde01e3 100644
    form.notes = newAccount.notes || ''
    form.proxy_id = newAccount.proxy_id
    form.concurrency = newAccount.concurrency
-@@ -5221,6 +5249,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+@@ -5288,6 +5316,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
        if (!cnSupportsNativeResponses(newAccount.platform, currentOpenCodeOrCNMode()) && editApiProtocol.value === 'responses') {
          editApiProtocol.value = 'chat_completions'
        }
@@ -516,8 +516,8 @@ index 387cc4e..bde01e3 100644
        const adaptiveDefaults = defaultCNAdaptiveBaseUrls(newAccount.platform, currentOpenCodeOrCNMode())
        const storedBaseUrls = (credentials.api_base_urls as Record<string, unknown> | undefined) || {}
        const legacyBaseUrl = typeof credentials.base_url === 'string' ? credentials.base_url.trim() : ''
-@@ -6006,6 +6037,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
-
+@@ -6073,6 +6104,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
+ 
  const handleSubmit = async () => {
    if (!props.account) return
 +  // The Mistral ACP runtime must be ready before a Vibe ACP account is sent.
@@ -525,12 +525,12 @@ index 387cc4e..bde01e3 100644
 +    return
 +  }
    const accountID = props.account.id
-
+ 
    if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
-@@ -6852,6 +6887,13 @@ const handleSubmit = async () => {
+@@ -6931,6 +6966,13 @@ const handleSubmit = async () => {
        updatePayload.extra = newExtra
      }
-
+ 
 +    if (mistralApiKeyMode.value) {
 +      updatePayload.extra = {
 +        ...(updatePayload.extra ?? props.account.extra),
@@ -979,10 +979,10 @@ index 0000000..bb6f0f4
 +})
 +</script>
 diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
-index 32082a4..dd6e5d2 100644
+index 8634ff2..59db4bc 100644
 --- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
 +++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
-@@ -851,7 +851,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+@@ -872,7 +872,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
      const labels = (testid: string) =>
        wrapper.get(`[data-testid="${testid}"]`).findAll('button').map(button => button.text().trim())
      expect(labels('platform-row-cn')).toEqual(['Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax'])
@@ -997,15 +997,15 @@ index fab8f0c..47e7f83 100644
 +++ b/frontend/src/components/account/__tests__/credentialsBuilder.platformCatalog.spec.ts
 @@ -59,7 +59,7 @@ const legacyZenRules = [
  ]
-
+ 
  function legacyIsMultiProtocol(platform: string): boolean {
 -  return ['kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud'].includes(platform)
 +  return ['kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud', 'mistral'].includes(platform)
  }
-
+ 
  function legacySupportsResponses(platform: string): boolean {
 @@ -68,7 +68,7 @@ function legacySupportsResponses(platform: string): boolean {
-
+ 
  function legacyHeaderOverride(platform: string, type: string): boolean {
    // ollama_cloud：后端 IsHeaderOverrideCapable 一直放行 apikey，旧前端漏列，改由清单驱动后对齐。
 -  if (['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline', 'ollama_cloud'].includes(platform)) {
@@ -1048,7 +1048,7 @@ index 46cfded..aae8ee7 100644
    PROVIDER_OLLAMA_CLOUD,
 +  PROVIDER_MISTRAL,
  } from '@/constants/channelMonitor'
-
+ 
  defineProps<{
 @@ -110,6 +111,7 @@ const providerFilterOptions = computed(() => [
    { value: PROVIDER_MINIMAX, label: t('monitorCommon.providers.minimax') },
@@ -1056,7 +1056,7 @@ index 46cfded..aae8ee7 100644
    { value: PROVIDER_OLLAMA_CLOUD, label: t('monitorCommon.providers.ollama_cloud') },
 +  { value: PROVIDER_MISTRAL, label: t('monitorCommon.providers.mistral') },
  ])
-
+ 
  const enabledFilterOptions = computed(() => [
 diff --git a/frontend/src/components/admin/monitor/MonitorFormDialog.vue b/frontend/src/components/admin/monitor/MonitorFormDialog.vue
 index cdef6fd..b863475 100644
@@ -1077,12 +1077,12 @@ index cdef6fd..b863475 100644
    { value: PROVIDER_OLLAMA_CLOUD, label: t('monitorCommon.providers.ollama_cloud') },
 +  { value: PROVIDER_MISTRAL, label: t('monitorCommon.providers.mistral') },
  ])
-
+ 
  // 国产 provider 预填的官方 endpoint（仅探活侧；配额模式 endpoint 可留空）。
 @@ -501,28 +504,29 @@ interface CheckModeOption {
    disabled: boolean
  }
-
+ 
 -const checkModeOptions = computed<CheckModeOption[]>(() => [
 -  {
 -    value: CHECK_MODE_PROBE,
@@ -1128,7 +1128,7 @@ index cdef6fd..b863475 100644
 +    },
 +  ]
 +})
-
+ 
  function checkModeButtonClass(mode: CheckMode): string {
    const active = form.check_mode === mode
 @@ -683,15 +687,10 @@ function selectProvider(provider: Provider) {
@@ -1174,7 +1174,7 @@ index 2a05bf7..4884ddb 100644
 +      modelLower.includes('voxtral') || modelLower.includes('magistral') ||
 +      modelLower.includes('ministral') || modelLower.includes('devstral') ||
 +      modelLower.includes('shieldstral') || modelLower.includes('timestral') || modelLower.includes('clipstral')) return 'mistral'
-
+ 
    // Meta Llama
    if (modelLower.includes('llama')) return 'meta'
 diff --git a/frontend/src/components/common/MonitorQuotaView.vue b/frontend/src/components/common/MonitorQuotaView.vue
@@ -1182,7 +1182,7 @@ index a155be9..2824e25 100644
 --- a/frontend/src/components/common/MonitorQuotaView.vue
 +++ b/frontend/src/components/common/MonitorQuotaView.vue
 @@ -9,17 +9,33 @@
-
+ 
      <!-- 用量窗口条形图（复用账号页 UsageProgressBar：同阈值配色、同倒计时格式） -->
      <div v-if="snapshot.success && tierRows.length" class="space-y-1">
 -      <UsageProgressBar
@@ -1224,12 +1224,12 @@ index a155be9..2824e25 100644
 +        />
 +      </template>
      </div>
-
+ 
      <!-- 余额（国产 payg；支持多币种） -->
 @@ -33,8 +49,14 @@
        </span>
      </div>
-
+ 
 -    <div v-if="!snapshot.success" class="truncate text-[10px] text-red-600 dark:text-red-400" :title="snapshot.error" data-testid="monitor-quota-error">
 -      {{ truncatedError }}
 +    <div
@@ -1254,12 +1254,12 @@ index a155be9..2824e25 100644
 +  vibe: 'monitorCommon.quota.windows.vibe',
 +  api: 'monitorCommon.quota.windows.api',
  }
-
+ 
  const labelI18nKeys: Record<string, string> = {
 @@ -101,6 +126,16 @@ function tierLabel(tier: MonitorQuotaTier): string {
    return `${label}/${window}`
  }
-
+ 
 +function noBudgetStatusLabel(tier: MonitorQuotaTier): string {
 +  if (tier.payg_enabled === true) {
 +    return `${t('monitorCommon.quota.noBudget')} · ${t('monitorCommon.quota.paygOn')}`
@@ -1272,11 +1272,11 @@ index a155be9..2824e25 100644
 +
  // tier 配色按数组顺序轮转（UsageProgressBar 支持的色板）。
  const tierColors: TierColor[] = ['indigo', 'emerald', 'purple', 'amber']
-
+ 
 @@ -124,8 +159,9 @@ const balanceRows = computed(() => {
    return []
  })
-
+ 
 -const truncatedError = computed(() => {
 +const isMistral = computed(() => props.snapshot?.source === 'mistral_quota')
 +const displayError = computed(() => {
@@ -1300,7 +1300,7 @@ index be9d759..2fde88a 100644
    <svg v-else-if="platform === 'openai'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
      <path
 diff --git a/frontend/src/components/keys/UseKeyModal.vue b/frontend/src/components/keys/UseKeyModal.vue
-index ff8f376..7ae57a3 100644
+index f29a287..384e383 100644
 --- a/frontend/src/components/keys/UseKeyModal.vue
 +++ b/frontend/src/components/keys/UseKeyModal.vue
 @@ -1322,6 +1322,7 @@ function generateRoutedCodexFiles(
@@ -1329,7 +1329,7 @@ index 424b6b9..8010a28 100644
    ollama_cloud: 'text-stone-600 dark:text-stone-300',
 +  mistral: 'text-orange-600 dark:text-orange-300',
  }
-
+ 
  const props = defineProps<{
 diff --git a/frontend/src/components/user/monitor/ProviderIcon.vue b/frontend/src/components/user/monitor/ProviderIcon.vue
 index 4e6e566..123200f 100644
@@ -1345,7 +1345,7 @@ index 4e6e566..123200f 100644
 +    ],
 +  },
  }
-
+ 
  const props = withDefaults(defineProps<{
 diff --git a/frontend/src/composables/useChannelMonitorFormat.ts b/frontend/src/composables/useChannelMonitorFormat.ts
 index b3afaa5..f1c26ea 100644
@@ -1389,10 +1389,10 @@ index b3afaa5..f1c26ea 100644
        return 'bg-gradient-to-br from-gray-100 to-gray-200 dark:from-dark-700 dark:to-dark-600'
    }
 diff --git a/frontend/src/composables/useModelWhitelist.ts b/frontend/src/composables/useModelWhitelist.ts
-index e89e0ac..0c99664 100644
+index a4b00a7..3d57d2a 100644
 --- a/frontend/src/composables/useModelWhitelist.ts
 +++ b/frontend/src/composables/useModelWhitelist.ts
-@@ -176,7 +176,20 @@ const mistralModels = [
+@@ -180,7 +180,20 @@ const mistralModels = [
    'mistral-small-latest', 'mistral-medium-latest', 'mistral-large-latest',
    'open-mistral-7b', 'open-mixtral-8x7b', 'open-mixtral-8x22b',
    'codestral-latest', 'codestral-mamba',
@@ -1412,10 +1412,10 @@ index e89e0ac..0c99664 100644
 +  { label: 'gpt-5-mini', from: 'gpt-5-mini', to: 'mistral-small-latest', color: mistralColor },
 +  { label: 'mistral-vibe-cli-latest', from: 'mistral-vibe-cli-latest', to: 'mistral-large-4', color: mistralColor }
  ]
-
+ 
  // Meta Llama
-@@ -591,6 +604,9 @@ export function getModelsByPlatform(platform: string): string[] {
-
+@@ -602,6 +615,9 @@ export function getModelsByPlatform(platform: string): string[] {
+ 
  // 按平台获取预设映射
  export function getPresetMappingsByPlatform(platform: string) {
 +  if (platform === 'mistral') {
@@ -1436,7 +1436,7 @@ index 4c19b63..24d35cc 100644
 +  'ollama_cloud',
 +  'mistral'
  ]
-
+ 
  describe('platform option catalogs', () => {
 @@ -61,11 +62,11 @@ describe('platform catalog with a newly registered platform', () => {
      expect(listPlatformIds()).toEqual(concretePlatforms)
@@ -1461,7 +1461,7 @@ index 5b33910..e451fa5 100644
  export const PROVIDER_OPENCODE_GO: Provider = 'opencode_go'
  export const PROVIDER_OLLAMA_CLOUD: Provider = 'ollama_cloud'
 +export const PROVIDER_MISTRAL: Provider = 'mistral'
-
+ 
  export const DEFAULT_GROK_ENDPOINT = 'https://api.x.ai'
  export const DEFAULT_GROK_MODEL = 'grok-4.5'
 @@ -53,10 +54,11 @@ export const PROVIDERS: readonly Provider[] = [
@@ -1470,11 +1470,11 @@ index 5b33910..e451fa5 100644
    PROVIDER_OLLAMA_CLOUD,
 +  PROVIDER_MISTRAL,
  ]
-
+ 
  /** 仅支持配额模式（无探活 adapter）的 provider。 */
 -export const QUOTA_ONLY_PROVIDERS: readonly Provider[] = [PROVIDER_ANTIGRAVITY]
 +export const QUOTA_ONLY_PROVIDERS: readonly Provider[] = [PROVIDER_ANTIGRAVITY, PROVIDER_MISTRAL]
-
+ 
  export const CHECK_MODES: readonly CheckMode[] = [
    CHECK_MODE_PROBE,
 diff --git a/frontend/src/constants/platformCatalog.builtin.json b/frontend/src/constants/platformCatalog.builtin.json
@@ -1514,7 +1514,7 @@ index f5d2000..54c837d 100644
    ]
  }
 diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
-index e4361ba..fbdd861 100644
+index e2c1f71..9a164d8 100644
 --- a/frontend/src/i18n/locales/en/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/en/admin/accounts.ts
 @@ -7,6 +7,31 @@ export default {
@@ -1550,7 +1550,7 @@ index e4361ba..fbdd861 100644
        refreshInterval30s: '30 seconds',
        autoRefreshCountdown: 'Auto refresh: {seconds}s',
 diff --git a/frontend/src/i18n/locales/en/dashboard.ts b/frontend/src/i18n/locales/en/dashboard.ts
-index 5f19eca..e7f9798 100644
+index 6fc654d..609eec3 100644
 --- a/frontend/src/i18n/locales/en/dashboard.ts
 +++ b/frontend/src/i18n/locales/en/dashboard.ts
 @@ -522,7 +522,8 @@ export default {
@@ -1585,7 +1585,7 @@ index 5f19eca..e7f9798 100644
        labels: {
          requests: 'Requests',
 diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
-index f72afa9..c8e6018 100644
+index 083abf3..2d75d68 100644
 --- a/frontend/src/i18n/locales/zh/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
 @@ -7,6 +7,31 @@ export default {
@@ -1621,7 +1621,7 @@ index f72afa9..c8e6018 100644
        refreshInterval30s: '30 秒',
        autoRefreshCountdown: '自动刷新：{seconds}s',
 diff --git a/frontend/src/i18n/locales/zh/dashboard.ts b/frontend/src/i18n/locales/zh/dashboard.ts
-index bd8741f..c3e2d02 100644
+index 83dcb13..05ecd88 100644
 --- a/frontend/src/i18n/locales/zh/dashboard.ts
 +++ b/frontend/src/i18n/locales/zh/dashboard.ts
 @@ -527,7 +527,8 @@ export default {
@@ -1656,12 +1656,12 @@ index bd8741f..c3e2d02 100644
        labels: {
          requests: '请求',
 diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
-index 5a5dae6..0c4a571 100644
+index 8e215c9..4a5039c 100644
 --- a/frontend/src/types/index.ts
 +++ b/frontend/src/types/index.ts
-@@ -948,7 +948,7 @@ export interface UpdateGroupRequest {
+@@ -952,7 +952,7 @@ export interface UpdateGroupRequest {
  // ==================== Account & Proxy Types ====================
-
+ 
  /** 前端内置专属界面（图标、配色、表单等）的平台。 */
 -export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'ollama_cloud'
 +export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'typesafe' | 'command_code' | 'cline' | 'ollama_cloud' | 'mistral'
@@ -1808,9 +1808,9 @@ diff --git a/frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts 
 index 3ffdc00..8e32973 100644
 --- a/frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts
 +++ b/frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts
-@@ -100,10 +100,10 @@ describe('channel monitor Grok provider', () => {
+@@ -100,11 +100,11 @@ describe('channel monitor Grok provider', () => {
      await flushPromises()
-
+ 
      expect(PROVIDERS).toContain(PROVIDER_GROK)
 -    // Provider grid mirrors the full backend oneof list (migration 239 CHECK):
 +    // The grid shows all 12 providers:
@@ -1822,3 +1822,4 @@ index 3ffdc00..8e32973 100644
 +    expect(providerButtons).toHaveLength(12)
      expect(providerButtons[0].element.parentElement?.className).toContain('grid-cols-2')
      expect(providerButtons[0].element.parentElement?.className).toContain('sm:grid-cols-4')
+ 
