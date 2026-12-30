@@ -27,10 +27,10 @@ index 1076d8a..675e417 100644
  	if account.RoutesProtocolByInbound() {
 diff --git a/backend/internal/service/mistral_acp.go b/backend/internal/service/mistral_acp.go
 new file mode 100644
-index 0000000..6408a33
+index 0000000..74e4f04
 --- /dev/null
 +++ b/backend/internal/service/mistral_acp.go
-@@ -0,0 +1,1373 @@
+@@ -0,0 +1,1359 @@
 +package service
 +
 +import (
@@ -535,6 +535,16 @@ index 0000000..6408a33
 +			group := acpToolGroup(turn.requestID)
 +			wireByCaller := acpWireToolNames(turn.tools, acpMaxMCPToolName-len(group)-1)
 +			var b strings.Builder
++			writeCall := func(name, id, args string) {
++				unavailable := ""
++				if wire, ok := wireByCaller[name]; ok {
++					name = "tools." + group + "." + wire
++				} else {
++					unavailable = ` unavailable="true"`
++				}
++				fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q%s><arguments>%s</arguments></historical_tool_call>",
++					name, id, unavailable, escapeMistralHistoryTags(args))
++			}
 +			b.WriteString("<conversation_history>\n")
 +			for _, message := range messages {
 +				if message.Role == "system" || message.Role == "developer" {
@@ -550,13 +560,7 @@ index 0000000..6408a33
 +				if rawCalls, canonicalCalls, callsOK := normalizeMistralToolCalls(message.ToolCalls); rawCalls != nil {
 +					if callsOK && len(canonicalCalls) > 0 {
 +						for _, record := range canonicalCalls {
-+							if wire, ok := wireByCaller[record.name]; ok {
-+								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q><arguments>%s</arguments></historical_tool_call>",
-+									"tools."+group+"."+wire, record.id, escapeMistralHistoryTags(string(record.arguments)))
-+							} else {
-+								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q unavailable=\"true\"><arguments>%s</arguments></historical_tool_call>",
-+									record.name, record.id, escapeMistralHistoryTags(string(record.arguments)))
-+							}
++							writeCall(record.name, record.id, string(record.arguments))
 +						}
 +					} else {
 +						for _, raw := range rawCalls {
@@ -568,13 +572,7 @@ index 0000000..6408a33
 +									args = decoded
 +								}
 +							}
-+							if wire, ok := wireByCaller[name]; ok {
-+								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q><arguments>%s</arguments></historical_tool_call>",
-+									"tools."+group+"."+wire, id, escapeMistralHistoryTags(args))
-+							} else {
-+								fmt.Fprintf(&b, "\n<historical_tool_call name=%q id=%q unavailable=\"true\"><arguments>%s</arguments></historical_tool_call>",
-+									name, id, escapeMistralHistoryTags(args))
-+							}
++							writeCall(name, id, args)
 +						}
 +					}
 +				}
@@ -758,11 +756,7 @@ index 0000000..6408a33
 +		return nil, err
 +	}
 +	req.Header.Set("Accept", "image/*,*/*;q=0.8")
-+	proxyURL := ""
-+	if account.ProxyID != nil && account.Proxy != nil {
-+		proxyURL = account.Proxy.URL()
-+	}
-+	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
++	resp, err := s.httpUpstream.Do(req, mistralProxyURL(account), account.ID, account.Concurrency)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -850,15 +844,6 @@ index 0000000..6408a33
 +	keepaliveMu       sync.Mutex
 +	cancelKeepalive   context.CancelFunc
 +	keepaliveDone     chan struct{}
-+}
-+
-+func newACPStreamWriter(pw *io.PipeWriter, signals *acpTurnSignals, idleInterval, keepaliveInterval time.Duration) *acpStreamWriter {
-+	return &acpStreamWriter{
-+		pw:                pw,
-+		signals:           signals,
-+		idleInterval:      idleInterval,
-+		keepaliveInterval: keepaliveInterval,
-+	}
 +}
 +
 +func (w *acpStreamWriter) writeFrame(frame []byte) error {
@@ -1022,11 +1007,7 @@ index 0000000..6408a33
 +			if err != nil {
 +				return nil, err
 +			}
-+			frame := make([]byte, 0, len(raw)+8)
-+			frame = append(frame, "data: "...)
-+			frame = append(frame, raw...)
-+			frame = append(frame, '\n', '\n')
-+			return frame, nil
++			return acpSSEFrame(raw), nil
 +		}
 +		writeDelta := func(emitCtx context.Context, delta map[string]any) error {
 +			recordFirst()
@@ -1193,7 +1174,12 @@ index 0000000..6408a33
 +	}
 +	turnCtx, cancel := context.WithCancel(ctx)
 +	reader, pw := io.Pipe()
-+	streamWriter = newACPStreamWriter(pw, signals, manager.idleTimeout, manager.keepaliveInterval)
++	streamWriter = &acpStreamWriter{
++		pw:                pw,
++		signals:           signals,
++		idleInterval:      manager.idleTimeout,
++		keepaliveInterval: manager.keepaliveInterval,
++	}
 +	ready = make(chan error, 1)
 +	startedStream := ready
 +	done := make(chan struct{})
